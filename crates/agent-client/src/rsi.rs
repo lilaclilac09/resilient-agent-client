@@ -287,14 +287,18 @@ impl RsiRunner {
                     last_stage = stage;
                     last_error = err.clone();
                     if failures <= self.config.max_retries {
+                        let retry_after_too_long = resp
+                            .retry_after_secs
+                            .is_some_and(|s| Duration::from_secs(s) > self.config.backoff_cap);
                         if resp.retry_after_unparsed
+                            || retry_after_too_long
                             || !self
                                 .client
                                 .retries()
                                 .try_spend_immediate(&origin_key, Instant::now())
                         {
-                            let reason = if resp.retry_after_unparsed {
-                                "unparsed Retry-After deadline; returning retryable error"
+                            let reason = if resp.retry_after_unparsed || retry_after_too_long {
+                                "Retry-After exceeds backoff_cap or is unparsed; returning retryable error"
                             } else {
                                 "shared retry budget exhausted; returning retryable error"
                             };
@@ -385,10 +389,31 @@ impl RsiRunner {
                     let err = e.to_string();
                     last_stage = stage;
                     last_error = err.clone();
+                    // When the circuit breaker is open, fail fast without
+                    // burning shared retry tokens on local breaker rejections.
+                    if matches!(e, ClientError::CircuitOpen { .. }) {
+                        self.record_event(RsiLogEntry {
+                            timestamp_ms: now_ms(),
+                            job_id: job_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                            stage,
+                            error: err.clone(),
+                            attempt,
+                            compensation:
+                                "circuit open; failing fast without spending retry budget".into(),
+                            escalation_reason: None,
+                            final_outcome: Some("failed_retryable".into()),
+                        });
+                        return JobOutcome::FailedRetryable {
+                            job_id: job_id.to_string(),
+                            stage,
+                            error: err,
+                            attempts: attempt,
+                        };
+                    }
                     let is_queue_or_open = matches!(
                         e,
-                        ClientError::CircuitOpen { .. }
-                            | ClientError::Pool(PoolError::QueueFull | PoolError::QueueTimeout)
+                        ClientError::Pool(PoolError::QueueFull | PoolError::QueueTimeout)
                     );
                     if failures <= self.config.max_retries {
                         if !self
