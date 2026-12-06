@@ -533,7 +533,16 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
     crit_rsi = (
         len(rsi_events) > 0
         and all(e.get("job_id") and e.get("stage") and e.get("error") and e.get("compensation") for e in rsi_events)
-        and any(e.get("escalation_reason") for e in rsi_events)
+        and all(
+            e.get("final_outcome") in (
+                None,
+                "succeeded_after_retry",
+                "succeeded_after_requeue",
+                "succeeded_on_escalated_path",
+                "failed_retryable",
+            )
+            for e in rsi_events
+        )
     )
 
     lines = [
