@@ -1,0 +1,82 @@
+[
+  {
+    "mode": "naive",
+    "vpn": "off",
+    "agents": 2,
+    "succeeded": 2,
+    "handshake_failed": 0,
+    "timed_out": 0,
+    "health_ok": 3,
+    "health_fail": 0,
+    "health_stayed_up": true,
+    "connections_opened": 2,
+    "connections_reused": 0,
+    "fd_before": 6,
+    "fd_peak": 7,
+    "fd_after": 6,
+    "elapsed_ms": 365.1,
+    "fail_by_stage": {}
+  },
+  {
+    "mode": "naive",
+    "vpn": "off",
+    "agents": 24,
+    "succeeded": 4,
+    "handshake_failed": 12,
+    "timed_out": 8,
+    "health_ok": 1,
+    "health_fail": 2,
+    "health_stayed_up": false,
+    "connections_opened": 24,
+    "connections_reused": 0,
+    "fd_before": 6,
+    "fd_peak": 29,
+    "fd_after": 20,
+    "elapsed_ms": 917.9,
+    "fail_by_stage": {
+      "first_http_response": 20,
+      "tcp_connect": 20
+    }
+  },
+  {
+    "mode": "naive",
+    "vpn": "on",
+    "agents": 2,
+    "succeeded": 1,
+    "handshake_failed": 0,
+    "timed_out": 1,
+    "health_ok": 13,
+    "health_fail": 0,
+    "health_stayed_up": true,
+    "connections_opened": 4,
+    "connections_reused": 0,
+    "fd_before": 21,
+    "fd_peak": 22,
+    "fd_after": 7,
+    "elapsed_ms": 1497.1,
+    "fail_by_stage": {
+      "first_http_response": 3
+    }
+  },
+  {
+    "mode": "naive",
+    "vpn": "on",
+    "agents": 24,
+    "succeeded": 1,
+    "handshake_failed": 22,
+    "timed_out": 1,
+    "health_ok": 12,
+    "health_fail": 0,
+    "health_stayed_up": true,
+    "connections_opened": 47,
+    "connections_reused": 0,
+    "fd_before": 7,
+    "fd_peak": 30,
+    "fd_after": 31,
+    "elapsed_ms": 1754.3,
+    "fail_by_stage": {
+      "tls_handshake": 39,
+      "first_http_response": 7
+    }
+  }
+]

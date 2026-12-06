@@ -20,9 +20,9 @@ pub mod proxy;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -114,8 +114,23 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
-    /// Hard upper bound on `max_per_origin` (SPEC §4.1).
-    pub const MAX_PER_ORIGIN_LIMIT: usize = 10;
+    /// Hard upper bound on `max_per_origin` (Step 3 bounded pool cap).
+    pub const MAX_PER_ORIGIN_LIMIT: usize = 16;
+
+    /// Step 3 starting defaults tuned for 24 concurrent agents over a VPN path.
+    pub fn vpn_resilient() -> Self {
+        Self {
+            max_per_origin: 16,
+            global_max: 32,
+            connect_timeout: Duration::from_secs(10),
+            io_timeout: Duration::from_secs(60),
+            total_timeout: Duration::from_secs(120),
+            idle_timeout: Duration::from_secs(60),
+            max_queue_per_origin: 100,
+            queue_timeout: Duration::from_secs(30),
+            fd_ceiling: None,
+        }
+    }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.max_per_origin == 0 || self.max_per_origin > Self::MAX_PER_ORIGIN_LIMIT {
@@ -156,11 +171,102 @@ impl Connector for DirectConnector {
     }
 }
 
-/// Resolve and try each address with a connect timeout.
+/// Default DNS cache TTL (Step 7: 60 seconds so 24 agents do not resolve
+/// the same host 24 times at once through a VPN).
+pub const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct DnsEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+fn dns_cache() -> &'static Mutex<HashMap<(String, u16), DnsEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, u16), DnsEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve `(host, port)` with a 60-second in-process cache of successful lookups.
+/// Returns `(addresses, cache_hit)`.
+pub fn resolve_cached(host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
+    let key = (host.to_string(), port);
+    let now = Instant::now();
+    {
+        let guard = dns_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            if now < entry.expires_at && !entry.addrs.is_empty() {
+                return Ok((entry.addrs.clone(), true));
+            }
+        }
+    }
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses resolved",
+        ));
+    }
+    {
+        let mut guard = dns_cache().lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            key,
+            DnsEntry {
+                addrs: addrs.clone(),
+                expires_at: Instant::now() + DNS_CACHE_TTL,
+            },
+        );
+    }
+    Ok((addrs, false))
+}
+
+/// Interleave IPv4 and IPv6 addresses (RFC 8305 Happy Eyeballs ordering) so a
+/// slow or blackholed address family falls back to the other family cleanly.
+fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for a in addrs {
+        if a.is_ipv4() {
+            v4.push(a);
+        } else {
+            v6.push(a);
+        }
+    }
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let max_len = v4.len().max(v6.len());
+    for i in 0..max_len {
+        if let Some(a) = v4.get(i) {
+            out.push(*a);
+        }
+        if let Some(a) = v6.get(i) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// Resolve (using the 60s DNS cache) and dial with Happy-Eyeballs address-family
+/// fallback within `timeout`.
 pub fn connect_any(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let (addrs, _) = resolve_cached(host, port)?;
+    let ordered = interleave_families(addrs);
+    let n = ordered.len().max(1);
+    let deadline = Instant::now() + timeout;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses resolved");
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
+    for (idx, addr) in ordered.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connect timeout across address families",
+            ));
+        }
+        // Reserve time for fallback families when multiple addresses exist.
+        let left_addrs = (n - idx) as u32;
+        let per_attempt = if left_addrs > 1 {
+            (remaining / left_addrs).max(Duration::from_millis(250)).min(remaining)
+        } else {
+            remaining
+        };
+        match TcpStream::connect_timeout(addr, per_attempt) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -729,7 +835,7 @@ mod tests {
     #[test]
     fn config_rejects_caps_above_spec() {
         assert!(PoolConfig {
-            max_per_origin: 11,
+            max_per_origin: PoolConfig::MAX_PER_ORIGIN_LIMIT + 1,
             ..Default::default()
         }
         .validate()

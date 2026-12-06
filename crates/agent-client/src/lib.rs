@@ -15,6 +15,7 @@ pub use retry_budget::{
     BackoffConfig, BudgetConfig, Decision, FailFast, RetryConfig, RetryCoordinator, RetryStats,
 };
 pub use telemetry_isolation as isolation;
+pub mod rsi_exec;
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -169,6 +170,8 @@ pub struct Request {
     pub priority: Priority,
     /// Defaults to RFC 9110 §9.2.2 by method.
     pub idempotent: Option<bool>,
+    /// Extra HTTP headers (e.g. `X-Idempotency-Key`, `X-Agent-Id`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Request {
@@ -179,6 +182,7 @@ impl Request {
             body: Vec::new(),
             priority: Priority::Interactive,
             idempotent: None,
+            headers: Vec::new(),
         }
     }
     pub fn post(path: &str, body: impl Into<Vec<u8>>) -> Self {
@@ -187,6 +191,10 @@ impl Request {
             body: body.into(),
             ..Self::get(path)
         }
+    }
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
     pub fn background(mut self) -> Self {
         self.priority = Priority::Background;
@@ -718,13 +726,24 @@ fn http_exchange<S: Read + Write>(
     req: &Request,
     max_body: usize,
 ) -> Result<(Response, bool), Fail> {
-    let head = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
         req.method,
         req.path,
         origin,
         req.body.len()
     );
+    for (k, v) in &req.headers {
+        if !k.bytes().any(|b| b == b'\r' || b == b'\n')
+            && !v.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+    }
+    head.push_str("\r\n");
     s.write_all(head.as_bytes())
         .and_then(|_| s.write_all(&req.body))
         .and_then(|_| s.flush())

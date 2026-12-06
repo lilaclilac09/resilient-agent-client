@@ -1,0 +1,10 @@
+[package]
+name = "exec-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+agent-client = { path = "../../crates/agent-client" }
+connection-pool = { path = "../../crates/connection-pool" }
+circuit-breaker = { path = "../../crates/circuit-breaker" }
+retry-budget = { path = "../../crates/retry-budget" }
