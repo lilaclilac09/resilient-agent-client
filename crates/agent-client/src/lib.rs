@@ -233,6 +233,9 @@ pub struct Response {
     pub body: Vec<u8>,
     pub attempts: u32,
     pub retry_after_secs: Option<u64>,
+    /// True when a `Retry-After` header was present but not a delta-seconds
+    /// integer (e.g. an HTTP-date), so callers will not retry early.
+    pub retry_after_unparsed: bool,
 }
 
 /// HTTP status codes eligible for retry (Step 5: 429 and 502/503/504 only;
@@ -536,11 +539,21 @@ impl Client {
                         && idempotent
                         && attempts < self.config.max_attempts
                     {
+                        // Never retry before a server's Retry-After deadline:
+                        // if it is an unparsed HTTP-date or exceeds total_timeout,
+                        // return the response immediately instead of truncating.
+                        if resp.retry_after_unparsed
+                            || resp
+                                .retry_after_secs
+                                .is_some_and(|s| Duration::from_secs(s) > self.config.pool.total_timeout)
+                        {
+                            return Ok(Response { attempts, ..resp });
+                        }
                         match self.retries.on_failure(&key, true, Instant::now()) {
                             Decision::Retry { after, coalesced } => {
                                 let wait = resp
                                     .retry_after_secs
-                                    .map(|s| Duration::from_secs(s.min(10)))
+                                    .map(Duration::from_secs)
                                     .map(|ra| ra.max(after))
                                     .unwrap_or(after);
                                 self.log(|| {
@@ -935,6 +948,7 @@ fn http_exchange<S: Read + Write>(
     let mut chunked = false;
     let mut keep_alive = true;
     let mut retry_after_secs: Option<u64> = None;
+    let mut retry_after_unparsed = false;
     for _ in 0..MAX_HEADERS {
         let mut h = String::new();
         if read_head_line(&mut r, &mut h).map_err(|e| classify(e, true))? == 0 {
@@ -951,6 +965,7 @@ fn http_exchange<S: Read + Write>(
                         body: Vec::new(),
                         attempts: 0,
                         retry_after_secs,
+                        retry_after_unparsed,
                     },
                     keep_alive,
                 ));
@@ -982,6 +997,7 @@ fn http_exchange<S: Read + Write>(
                     body,
                     attempts: 0,
                     retry_after_secs,
+                    retry_after_unparsed,
                 },
                 keep_alive,
             ));
@@ -1004,6 +1020,8 @@ fn http_exchange<S: Read + Write>(
         } else if let Some(v) = lower.strip_prefix("retry-after:") {
             if let Ok(secs) = v.trim().parse::<u64>() {
                 retry_after_secs = Some(secs);
+            } else if !v.trim().is_empty() {
+                retry_after_unparsed = true;
             }
         } else if lower.starts_with("connection:") && lower.contains("close") {
             keep_alive = false;
