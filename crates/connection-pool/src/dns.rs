@@ -1,23 +1,25 @@
-//! TTL DNS cache (default 60 s) and Happy Eyeballs (RFC 8305-style)
-//! address-family fallback for [`crate::connect_any`].
+//! TTL DNS cache (default 60 s) with single-flight miss coalescing and
+//! Happy Eyeballs (RFC 8305-style) interleaved address-family fallback
+//! for [`crate::connect_any`].
 //!
-//! Under a VPN with many concurrent agents, caching successful DNS
+//! Under a VPN with many concurrent agents, caching + coalescing DNS
 //! resolutions prevents 24 agents from issuing 24 simultaneous lookups
-//! for the same host, and interleaving IPv6/IPv4 attempts avoids burning
-//! the full connect timeout on a slow or unreachable address family.
+//! for the same host, and interleaving IPv6/IPv4 attempts with a bounded
+//! per-attempt slice avoids burning the full connect timeout on a dead
+//! address family while keeping strictly one socket open per pool slot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default TTL for cached DNS entries (60 seconds).
 pub const DEFAULT_DNS_TTL: Duration = Duration::from_secs(60);
 
-/// Stagger delay before starting the next address-family attempt.
-pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// Floor for each per-address connect slice during interleaved fallback.
+pub const HAPPY_EYEBALLS_MIN_SLICE: Duration = Duration::from_millis(250);
 
 /// Timing breakdown recorded during a single dial.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,10 +34,17 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
-/// Thread-safe TTL cache for resolved socket addresses.
+struct CacheState {
+    entries: HashMap<(String, u16), CacheEntry>,
+    in_flight: HashSet<(String, u16)>,
+}
+
+/// Thread-safe TTL cache for resolved socket addresses with single-flight
+/// coalescing on concurrent misses.
 pub struct DnsCache {
     ttl: Duration,
-    entries: Mutex<HashMap<(String, u16), CacheEntry>>,
+    state: Mutex<CacheState>,
+    cv: Condvar,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -44,7 +53,11 @@ impl DnsCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(CacheState {
+                entries: HashMap::new(),
+                in_flight: HashSet::new(),
+            }),
+            cv: Condvar::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -52,21 +65,47 @@ impl DnsCache {
 
     /// Resolve `host:port`, returning `(addrs, cache_hit)`.
     /// Numeric IP literals are parsed directly without hitting DNS.
+    /// Concurrent misses for the same key wait for the in-flight lookup.
     pub fn resolve(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok((vec![SocketAddr::new(ip, port)], true));
         }
         let key = (host.to_ascii_lowercase(), port);
-        let now = Instant::now();
         {
-            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get(&key) {
-                if now < entry.expires_at && !entry.addrs.is_empty() {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok((entry.addrs.clone(), true));
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let now = Instant::now();
+                if let Some(entry) = g.entries.get(&key) {
+                    if now < entry.expires_at && !entry.addrs.is_empty() {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok((entry.addrs.clone(), true));
+                    }
                 }
+                if !g.in_flight.contains(&key) {
+                    g.in_flight.insert(key.clone());
+                    break;
+                }
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
+
+        // Guard ensures `in_flight` is always cleared even on error/panic.
+        struct FlightGuard<'a> {
+            cache: &'a DnsCache,
+            key: (String, u16),
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight.remove(&self.key);
+                self.cache.cv.notify_all();
+            }
+        }
+        let _guard = FlightGuard {
+            cache: self,
+            key: key.clone(),
+        };
+
         self.misses.fetch_add(1, Ordering::Relaxed);
         let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
         if addrs.is_empty() {
@@ -76,8 +115,8 @@ impl DnsCache {
             ));
         }
         if !self.ttl.is_zero() {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.entries.insert(
                 key,
                 CacheEntry {
                     addrs: addrs.clone(),
@@ -96,9 +135,10 @@ impl DnsCache {
     }
 
     pub fn clear(&self) {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .clear();
     }
 }
@@ -147,9 +187,11 @@ pub fn interleave_addresses(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     out
 }
 
-/// Connect using Happy Eyeballs staggered fallback across interleaved
-/// address families. Winning socket is returned; any slower connections
-/// that complete later are shut down immediately so no FDs leak.
+/// Connect across all interleaved IPv6/IPv4 addresses within `timeout`,
+/// using strictly one socket at a time so pool socket caps are never
+/// exceeded. Each address gets a bounded slice of the remaining budget so
+/// a stalled address family falls back to the alternate family without
+/// exhausting the full connect timeout.
 pub fn connect_happy_eyeballs(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -158,109 +200,28 @@ pub fn connect_happy_eyeballs(addrs: &[SocketAddr], timeout: Duration) -> io::Re
         ));
     }
     let ordered = interleave_addresses(addrs);
-    if ordered.len() == 1 {
-        return TcpStream::connect_timeout(&ordered[0], timeout);
-    }
-
-    let candidates: Vec<SocketAddr> = ordered.into_iter().take(6).collect();
     let deadline = Instant::now() + timeout;
+    let total = ordered.len();
+    let mut last_err = io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
 
-    struct Race {
-        winner: Option<TcpStream>,
-        last_err: Option<io::Error>,
-        finished: usize,
-    }
-
-    let state = Arc::new((
-        Mutex::new(Race {
-            winner: None,
-            last_err: None,
-            finished: 0,
-        }),
-        Condvar::new(),
-    ));
-    let done = Arc::new(AtomicBool::new(false));
-    let mut launched = 0usize;
-
-    for (idx, addr) in candidates.iter().copied().enumerate() {
+    for (idx, addr) in ordered.into_iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
         let rem = deadline.saturating_duration_since(now);
-        launched += 1;
-        let st = state.clone();
-        let d = done.clone();
-        std::thread::spawn(move || {
-            let res = TcpStream::connect_timeout(&addr, rem);
-            let (lock, cv) = &*st;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.finished += 1;
-            match res {
-                Ok(stream) => {
-                    if !d.swap(true, Ordering::SeqCst) && g.winner.is_none() {
-                        g.winner = Some(stream);
-                    } else {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        drop(stream);
-                    }
-                }
-                Err(e) => {
-                    g.last_err = Some(e);
-                }
-            }
-            cv.notify_all();
-        });
-
-        let has_more = idx + 1 < candidates.len();
-        let wait_until = if has_more {
-            (Instant::now() + HAPPY_EYEBALLS_DELAY).min(deadline)
+        let left = (total - idx) as u32;
+        let slice = if left <= 1 {
+            rem
         } else {
-            deadline
+            (rem / left).max(HAPPY_EYEBALLS_MIN_SLICE).min(rem)
         };
-
-        let (lock, cv) = &*state;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(stream) = g.winner.take() {
-                return Ok(stream);
-            }
-            // If all launched attempts have already failed, start the next
-            // candidate immediately instead of sleeping the stagger delay.
-            if has_more && g.finished >= launched {
-                break;
-            }
-            let now = Instant::now();
-            if now >= wait_until || (!has_more && g.finished >= launched) {
-                break;
-            }
-            let (ng, _) = cv
-                .wait_timeout(g, wait_until.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            g = ng;
+        match TcpStream::connect_timeout(&addr, slice) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e,
         }
     }
-
-    // Wait for any remaining in-flight attempts up to the overall deadline.
-    let (lock, cv) = &*state;
-    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(stream) = g.winner.take() {
-            return Ok(stream);
-        }
-        let now = Instant::now();
-        if g.finished >= launched || now >= deadline {
-            done.store(true, Ordering::SeqCst);
-            return Err(g
-                .last_err
-                .take()
-                .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect timed out")));
-        }
-        let (ng, _) = cv
-            .wait_timeout(g, deadline.saturating_duration_since(now))
-            .unwrap_or_else(|e| e.into_inner());
-        g = ng;
-    }
+    Err(last_err)
 }
 
 /// Resolve through `cache` and dial with Happy Eyeballs, returning timing.
@@ -290,6 +251,7 @@ pub fn connect_cached_timed(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn interleave_alternates_v6_and_v4() {
@@ -324,22 +286,43 @@ mod tests {
     }
 
     #[test]
-    fn happy_eyeballs_falls_back_to_working_address() {
-        // Bind one real IPv4 listener and one closed port to force fallback.
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_port = closed.local_addr().unwrap().port();
-        drop(closed);
+    fn concurrent_dns_misses_coalesce_to_one_lookup() {
+        let cache = Arc::new(DnsCache::new(Duration::from_secs(60)));
+        let barrier = Arc::new(Barrier::new(12));
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let (c, b) = (cache.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.resolve("localhost", 80).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (hits, misses) = cache.stats();
+        assert_eq!(misses, 1, "expected single-flight lookup, got {misses} misses");
+        assert_eq!(hits, 11);
+    }
+
+    #[test]
+    fn happy_eyeballs_falls_back_past_more_than_six_dead_addresses() {
+        let mut addrs = Vec::new();
+        for _ in 0..7 {
+            let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+            let dead_port = closed.local_addr().unwrap().port();
+            drop(closed);
+            addrs.push(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dead_port));
+        }
 
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_addr = live.local_addr().unwrap();
         let _accept = std::thread::spawn(move || {
             let _ = live.accept();
         });
+        addrs.push(live_addr);
 
-        let addrs = vec![
-            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dead_port),
-            live_addr,
-        ];
         let stream = connect_happy_eyeballs(&addrs, Duration::from_secs(2)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
     }
