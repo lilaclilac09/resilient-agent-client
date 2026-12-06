@@ -430,6 +430,10 @@ class ResilientExecServer:
             pass
         for c in conns:
             try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 c.close()
             except OSError:
                 pass
@@ -493,7 +497,15 @@ def run_case(
     return summary, events, stderr.splitlines()
 
 
+def _display_path(p: Path) -> str:
+    try:
+        return str(p.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        return str(p)
+
+
 def write_fix_report(report_path: Path, log_path: Path, data: dict):
+    log_display = _display_path(log_path)
     before = data["matrix_before"]
     after = data["matrix_after"]
     burst = data["step8_burst"]
@@ -527,7 +539,7 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
     lines = [
         "# FIX-REPORT — resilient-agent-client (24-Agent Concurrency & Proxy/VPN Resilience)",
         "",
-        f"Generated programmatically from `{log_path.relative_to(REPO_ROOT)}` on {data['measured_at']}.",
+        f"Generated programmatically from `{log_display}` on {data['measured_at']}.",
         f"Proxy environment for this run: **{proxy_kind}**.",
         "",
         "> **Scope & VPN note:** `resilient-agent-client` is a Rust HTTP/1.1 client library, stdio MCP server (`agent-fetch-mcp`), and local loopback harness (it has no production code-execution website). This run used a local loopback execution server + simulated VPN CONNECT proxy because no real VPN (`mihomo` / TUN) exists on this VM. Real VPN-on verification on your machine is run via:",
@@ -608,7 +620,7 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
     ]
 
     if not rsi_events:
-        lines.append(f"No jobs failed during Step 8 runs (verified in `{log_path.relative_to(REPO_ROOT)}`).")
+        lines.append(f"No jobs failed during Step 8 runs (verified in `{log_display}`).")
     else:
         # Aggregate one row per failed job_id with its full compensation history & final outcome.
         by_job: dict[str, list[dict]] = {}
@@ -633,14 +645,14 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
                 f"| `{jid}` | `{agent}` | `{stages}` | {first_err} | {max_attempt} | {comps} | `{final}` |"
             )
         lines.append(
-            f"\n*({len(by_job)} failed jobs across {len(rsi_events)} recorded RSI events; full raw JSONL in `{log_path.relative_to(REPO_ROOT)}`.)*"
+            f"\n*({len(by_job)} failed jobs across {len(rsi_events)} recorded RSI events; full raw JSONL in `{log_display}`.)*"
         )
 
     lines += [
         "",
         "## If It Happens Again (Operator Runbook)",
         "",
-        f"- **One log file to check:** `{log_path.relative_to(REPO_ROOT)}` (search for `\"type\":\"rsi_event\"` and check `stage` + `escalation_reason`).",
+        f"- **One log file to check:** `{log_display}` (search for `\"type\":\"rsi_event\"` and check `stage` + `escalation_reason`).",
         "- **One setting to adjust first:** Lower `max_concurrent` (execution semaphore, default `8`) or `PoolConfig::max_per_origin` (default `8`) to `4` if `stage=\"tcp_connect\"` or `stage=\"tls_handshake\"` spikes under a slow VPN route.",
         "",
     ]
