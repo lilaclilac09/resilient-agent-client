@@ -156,9 +156,13 @@ fn main() {
         .unwrap_or(250);
 
     let (scheme, origin, path) = parse_url(&url).expect("valid --url");
-    let proxy_origin = proxy_arg
-        .as_deref()
-        .and_then(agent_client::parse_http_proxy_url);
+    let proxy_origin = match proxy_arg.as_deref() {
+        Some(raw) => Some(agent_client::parse_http_proxy_url(raw).unwrap_or_else(|| {
+            eprintln!("invalid or unsupported --proxy URL: {raw} (expected http://host:port without credentials)");
+            std::process::exit(2);
+        })),
+        None => None,
+    };
 
     let fd_start = fd_count();
     let fd_peak = Arc::new(AtomicU64::new(fd_start as u64));
@@ -256,7 +260,7 @@ fn main() {
     } else {
         let proxy_mode = match proxy_origin {
             Some(p) => ProxyMode::Http(HttpConnectProxy::new(p)),
-            None => ProxyMode::FromEnv,
+            None => ProxyMode::Direct,
         };
         let cfg = ClientConfig {
             pool: PoolConfig {
