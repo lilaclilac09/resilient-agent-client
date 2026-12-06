@@ -14,7 +14,7 @@ use crate::{is_retryable_status, Client, ClientError, Logger, Origin, Request, S
 use connection_pool::{global_dns_cache, PoolError};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureStage {
@@ -221,6 +221,7 @@ impl RsiRunner {
         job_id: &str,
         agent_id: &str,
     ) -> JobOutcome {
+        let origin_key = origin.key();
         let mut rng = seed_for(job_id, agent_id);
         let mut failures = 0u32;
         let mut requeued = false;
@@ -286,6 +287,35 @@ impl RsiRunner {
                     last_stage = stage;
                     last_error = err.clone();
                     if failures <= self.config.max_retries {
+                        if resp.retry_after_unparsed
+                            || !self
+                                .client
+                                .retries()
+                                .try_spend_immediate(&origin_key, Instant::now())
+                        {
+                            let reason = if resp.retry_after_unparsed {
+                                "unparsed Retry-After deadline; returning retryable error"
+                            } else {
+                                "shared retry budget exhausted; returning retryable error"
+                            };
+                            self.record_event(RsiLogEntry {
+                                timestamp_ms: now_ms(),
+                                job_id: job_id.to_string(),
+                                agent_id: agent_id.to_string(),
+                                stage,
+                                error: err.clone(),
+                                attempt,
+                                compensation: reason.into(),
+                                escalation_reason: None,
+                                final_outcome: Some("failed_retryable".into()),
+                            });
+                            return JobOutcome::FailedRetryable {
+                                job_id: job_id.to_string(),
+                                stage,
+                                error: format!("{err} ({reason})"),
+                                attempts: attempt,
+                            };
+                        }
                         let base_wait = full_jitter_backoff(
                             self.config.backoff_base,
                             self.config.backoff_cap,
@@ -294,7 +324,7 @@ impl RsiRunner {
                         );
                         let wait = resp
                             .retry_after_secs
-                            .map(|s| Duration::from_secs(s.min(5)))
+                            .map(Duration::from_secs)
                             .map(|ra| ra.max(base_wait))
                             .unwrap_or(base_wait);
                         requeued = true;
@@ -361,6 +391,29 @@ impl RsiRunner {
                             | ClientError::Pool(PoolError::QueueFull | PoolError::QueueTimeout)
                     );
                     if failures <= self.config.max_retries {
+                        if !self
+                            .client
+                            .retries()
+                            .try_spend_immediate(&origin_key, Instant::now())
+                        {
+                            self.record_event(RsiLogEntry {
+                                timestamp_ms: now_ms(),
+                                job_id: job_id.to_string(),
+                                agent_id: agent_id.to_string(),
+                                stage,
+                                error: err.clone(),
+                                attempt,
+                                compensation: "shared retry budget exhausted; returning retryable error".into(),
+                                escalation_reason: None,
+                                final_outcome: Some("failed_retryable".into()),
+                            });
+                            return JobOutcome::FailedRetryable {
+                                job_id: job_id.to_string(),
+                                stage,
+                                error: format!("{err} (shared retry budget exhausted)"),
+                                attempts: attempt,
+                            };
+                        }
                         let wait = full_jitter_backoff(
                             self.config.backoff_base,
                             self.config.backoff_cap,
@@ -445,6 +498,29 @@ impl RsiRunner {
         };
 
         let esc_attempt = failures + 1;
+        if !self
+            .client
+            .retries()
+            .try_spend_immediate(&origin_key, Instant::now())
+        {
+            self.record_event(RsiLogEntry {
+                timestamp_ms: now_ms(),
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                stage: last_stage,
+                error: last_error.clone(),
+                attempt: esc_attempt,
+                compensation: "shared retry budget exhausted before escalation".into(),
+                escalation_reason: Some(esc_reason),
+                final_outcome: Some("failed_retryable".into()),
+            });
+            return JobOutcome::FailedRetryable {
+                job_id: job_id.to_string(),
+                stage: last_stage,
+                error: format!("{last_error} (shared retry budget exhausted)"),
+                attempts: esc_attempt,
+            };
+        }
         let esc_req = Request::post(path, body.to_vec())
             .with_idempotency_key(job_id)
             .with_header("X-Agent-Id", agent_id)
