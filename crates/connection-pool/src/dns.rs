@@ -4,15 +4,16 @@
 //!
 //! Under a VPN with many concurrent agents, caching + coalescing DNS
 //! resolutions prevents 24 agents from issuing 24 simultaneous lookups
-//! for the same host, and interleaving IPv6/IPv4 attempts with a bounded
-//! per-attempt slice avoids burning the full connect timeout on a dead
-//! address family while keeping strictly one socket open per pool slot.
+//! for the same host (and shares failures with waiters instead of
+//! serializing retries), while interleaving IPv6/IPv4 attempts with a
+//! bounded probe slice preserves most of the connect timeout for the
+//! fallback family and keeps strictly one socket open per pool slot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default TTL for cached DNS entries (60 seconds).
@@ -20,6 +21,10 @@ pub const DEFAULT_DNS_TTL: Duration = Duration::from_secs(60);
 
 /// Floor for each per-address connect slice during interleaved fallback.
 pub const HAPPY_EYEBALLS_MIN_SLICE: Duration = Duration::from_millis(250);
+
+/// Cap for non-final candidate connect slices so a blackholed primary
+/// address leaves the bulk of the connect timeout for fallback addresses.
+pub const HAPPY_EYEBALLS_MAX_PROBE_SLICE: Duration = Duration::from_secs(1);
 
 /// Timing breakdown recorded during a single dial.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,17 +39,46 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+type FlightOutcome = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
+
+struct InFlight {
+    outcome: Mutex<Option<FlightOutcome>>,
+    cv: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, res: FlightOutcome) {
+        let mut g = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(res);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> FlightOutcome {
+        let mut g = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.clone().unwrap()
+    }
+}
+
 struct CacheState {
     entries: HashMap<(String, u16), CacheEntry>,
-    in_flight: HashSet<(String, u16)>,
+    in_flight: HashMap<(String, u16), Arc<InFlight>>,
 }
 
 /// Thread-safe TTL cache for resolved socket addresses with single-flight
-/// coalescing on concurrent misses.
+/// coalescing on concurrent misses (sharing both successes and failures).
 pub struct DnsCache {
     ttl: Duration,
     state: Mutex<CacheState>,
-    cv: Condvar,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -55,9 +89,8 @@ impl DnsCache {
             ttl,
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
             }),
-            cv: Condvar::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -65,66 +98,111 @@ impl DnsCache {
 
     /// Resolve `host:port`, returning `(addrs, cache_hit)`.
     /// Numeric IP literals are parsed directly without hitting DNS.
-    /// Concurrent misses for the same key wait for the in-flight lookup.
+    /// Concurrent misses for the same key share the leader's result
+    /// (both success and failure) without issuing duplicate lookups.
     pub fn resolve(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok((vec![SocketAddr::new(ip, port)], true));
         }
         let key = (host.to_ascii_lowercase(), port);
+        let waiter: Option<Arc<InFlight>>;
+        let leader: Option<Arc<InFlight>>;
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                let now = Instant::now();
-                if let Some(entry) = g.entries.get(&key) {
-                    if now < entry.expires_at && !entry.addrs.is_empty() {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok((entry.addrs.clone(), true));
-                    }
+            let now = Instant::now();
+            if let Some(entry) = g.entries.get(&key) {
+                if now < entry.expires_at && !entry.addrs.is_empty() {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok((entry.addrs.clone(), true));
                 }
-                if !g.in_flight.contains(&key) {
-                    g.in_flight.insert(key.clone());
-                    break;
-                }
-                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(existing) = g.in_flight.get(&key) {
+                waiter = Some(existing.clone());
+                leader = None;
+            } else {
+                let flight = Arc::new(InFlight::new());
+                g.in_flight.insert(key.clone(), flight.clone());
+                waiter = None;
+                leader = Some(flight);
             }
         }
 
-        // Guard ensures `in_flight` is always cleared even on error/panic.
+        if let Some(flight) = waiter {
+            return match flight.wait() {
+                Ok(addrs) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    Ok((addrs, true))
+                }
+                Err((kind, msg)) => Err(io::Error::new(kind, msg)),
+            };
+        }
+
+        let flight = leader.unwrap();
+        // Guard ensures `in_flight` is removed and waiters are woken even on panic.
         struct FlightGuard<'a> {
             cache: &'a DnsCache,
             key: (String, u16),
+            flight: Arc<InFlight>,
+            finished: bool,
         }
         impl Drop for FlightGuard<'_> {
             fn drop(&mut self) {
+                if !self.finished {
+                    self.flight.finish(Err((
+                        io::ErrorKind::Other,
+                        "dns lookup aborted".to_string(),
+                    )));
+                }
                 let mut g = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
                 g.in_flight.remove(&self.key);
-                self.cache.cv.notify_all();
             }
         }
-        let _guard = FlightGuard {
+        let mut guard = FlightGuard {
             cache: self,
             key: key.clone(),
+            flight: flight.clone(),
+            finished: false,
         };
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-        if addrs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no addresses resolved",
-            ));
+        let lookup_res: io::Result<Vec<SocketAddr>> = (host, port)
+            .to_socket_addrs()
+            .and_then(|iter| {
+                let addrs: Vec<SocketAddr> = iter.collect();
+                if addrs.is_empty() {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no addresses resolved",
+                    ))
+                } else {
+                    Ok(addrs)
+                }
+            });
+
+        match lookup_res {
+            Ok(addrs) => {
+                if !self.ttl.is_zero() {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.entries.insert(
+                        key,
+                        CacheEntry {
+                            addrs: addrs.clone(),
+                            expires_at: Instant::now() + self.ttl,
+                        },
+                    );
+                }
+                flight.finish(Ok(addrs.clone()));
+                guard.finished = true;
+                Ok((addrs, false))
+            }
+            Err(e) => {
+                let kind = e.kind();
+                let msg = e.to_string();
+                flight.finish(Err((kind, msg)));
+                guard.finished = true;
+                Err(e)
+            }
         }
-        if !self.ttl.is_zero() {
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.entries.insert(
-                key,
-                CacheEntry {
-                    addrs: addrs.clone(),
-                    expires_at: Instant::now() + self.ttl,
-                },
-            );
-        }
-        Ok((addrs, false))
     }
 
     pub fn stats(&self) -> (u64, u64) {
@@ -189,9 +267,9 @@ pub fn interleave_addresses(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 
 /// Connect across all interleaved IPv6/IPv4 addresses within `timeout`,
 /// using strictly one socket at a time so pool socket caps are never
-/// exceeded. Each address gets a bounded slice of the remaining budget so
-/// a stalled address family falls back to the alternate family without
-/// exhausting the full connect timeout.
+/// exceeded. Non-final candidates are capped at [`HAPPY_EYEBALLS_MAX_PROBE_SLICE`]
+/// so a blackholed primary address leaves the bulk of `timeout` for fallback
+/// candidates.
 pub fn connect_happy_eyeballs(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -214,7 +292,9 @@ pub fn connect_happy_eyeballs(addrs: &[SocketAddr], timeout: Duration) -> io::Re
         let slice = if left <= 1 {
             rem
         } else {
-            (rem / left).max(HAPPY_EYEBALLS_MIN_SLICE).min(rem)
+            (rem / left)
+                .clamp(HAPPY_EYEBALLS_MIN_SLICE, HAPPY_EYEBALLS_MAX_PROBE_SLICE)
+                .min(rem)
         };
         match TcpStream::connect_timeout(&addr, slice) {
             Ok(stream) => return Ok(stream),
