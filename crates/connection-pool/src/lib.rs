@@ -15,12 +15,15 @@
 //! or [`proxy::HttpConnectProxy`] (HTTP CONNECT through a local proxy
 //! such as mihomo's `mixed-port`).
 
+pub mod dns;
 pub mod proxy;
+
+pub use dns::{connect_cached_timed, global_dns_cache, DialTiming, DnsCache};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -156,16 +159,11 @@ impl Connector for DirectConnector {
     }
 }
 
-/// Resolve and try each address with a connect timeout.
+/// Resolve (with 60 s TTL cache) and connect using Happy Eyeballs
+/// address-family fallback.
 pub fn connect_any(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses resolved");
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    let (stream, _timing) = connect_cached_timed(global_dns_cache(), host, port, timeout)?;
+    Ok(stream)
 }
 
 #[derive(Debug)]
@@ -208,6 +206,11 @@ pub struct PoolStats {
     /// Sockets currently open (in use + idle).
     pub open_now: usize,
     pub idle_now: usize,
+    /// Queue depth and wait-time instrumentation.
+    pub queue_depth_now: usize,
+    pub queue_depth_peak: usize,
+    pub queue_wait_count: u64,
+    pub queue_wait_ms_total: u64,
 }
 
 struct Idle {
@@ -277,9 +280,11 @@ impl Pool {
     pub fn checkout(&self, origin: &Origin, priority: Priority) -> Result<Conn, PoolError> {
         let cfg = self.shared.config;
         let key = origin.key();
-        let deadline = Instant::now() + cfg.queue_timeout;
+        let started_checkout = Instant::now();
+        let deadline = started_checkout + cfg.queue_timeout;
         let mut g = self.lock();
         let mut queued = false;
+        let mut queue_waited = Duration::ZERO;
         loop {
             let now = Instant::now();
             reap_slot(&mut g, &key, cfg.idle_timeout, now);
@@ -290,8 +295,12 @@ impl Pool {
             if let Some(idle) = (!yield_idle).then(|| slot.idle.pop()).flatten() {
                 inner.stats.reused += 1;
                 inner.stats.idle_now -= 1;
+                if queued {
+                    inner.stats.queue_wait_count += 1;
+                    inner.stats.queue_wait_ms_total += queue_waited.as_millis() as u64;
+                }
                 drop(g);
-                return Ok(self.make_conn(key, idle.stream, true, idle.session));
+                return Ok(self.make_conn(key, idle.stream, true, idle.session, queue_waited));
             }
 
             let interactive_ahead = slot.waiting_interactive > 0;
@@ -307,8 +316,12 @@ impl Pool {
                     inner.stats.peak_per_origin = inner.stats.peak_per_origin.max(slot.open);
                     inner.stats.peak_global = inner.stats.peak_global.max(inner.global_open);
                     inner.stats.open_now = inner.global_open;
+                    if queued {
+                        inner.stats.queue_wait_count += 1;
+                        inner.stats.queue_wait_ms_total += queue_waited.as_millis() as u64;
+                    }
                     drop(g);
-                    return self.dial(origin, key);
+                    return self.dial(origin, key, queue_waited);
                 }
             }
 
@@ -338,13 +351,18 @@ impl Pool {
                 Priority::Interactive => slot.waiting_interactive += 1,
                 Priority::Background => slot.waiting_background += 1,
             }
+            g.stats.queue_depth_now += 1;
+            g.stats.queue_depth_peak = g.stats.queue_depth_peak.max(g.stats.queue_depth_now);
             queued = true;
+            let wait_start = Instant::now();
             let (ng, _) = self
                 .shared
                 .cv
                 .wait_timeout(g, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             g = ng;
+            queue_waited += wait_start.elapsed();
+            g.stats.queue_depth_now = g.stats.queue_depth_now.saturating_sub(1);
             let slot = g.slots.get_mut(&key).expect("slot exists");
             match priority {
                 Priority::Interactive => slot.waiting_interactive -= 1,
@@ -353,10 +371,12 @@ impl Pool {
         }
     }
 
-    fn dial(&self, origin: &Origin, key: String) -> Result<Conn, PoolError> {
+    fn dial(&self, origin: &Origin, key: String, queue_wait: Duration) -> Result<Conn, PoolError> {
         let cfg = self.shared.config;
+        let t_dial = Instant::now();
         match self.shared.connector.connect(origin, cfg.connect_timeout) {
             Ok(stream) => {
+                let dial_elapsed = t_dial.elapsed();
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(cfg.io_timeout));
                 let _ = stream.set_write_timeout(Some(cfg.io_timeout));
@@ -366,7 +386,9 @@ impl Pool {
                         debug_assert!(n <= ceiling, "process FD count {n} above ceiling {ceiling}");
                     }
                 }
-                Ok(self.make_conn(key, stream, false, None))
+                let mut conn = self.make_conn(key, stream, false, None, queue_wait);
+                conn.dial_ms = dial_elapsed.as_millis() as u64;
+                Ok(conn)
             }
             Err(e) => {
                 let mut g = self.lock();
@@ -385,6 +407,7 @@ impl Pool {
         stream: TcpStream,
         reused: bool,
         session: Option<Session>,
+        queue_wait: Duration,
     ) -> Conn {
         Conn {
             session,
@@ -395,6 +418,8 @@ impl Pool {
             total_timeout: self.shared.config.total_timeout,
             io_timeout: self.shared.config.io_timeout,
             reused,
+            queue_wait,
+            dial_ms: 0,
         }
     }
 
@@ -549,10 +574,22 @@ pub struct Conn {
     total_timeout: Duration,
     io_timeout: Duration,
     reused: bool,
+    queue_wait: Duration,
+    dial_ms: u64,
     session: Option<Session>,
 }
 
 impl Conn {
+    /// Time spent waiting in the pool queue before acquiring this connection.
+    pub fn queue_wait(&self) -> Duration {
+        self.queue_wait
+    }
+
+    /// Time spent dialling (DNS + TCP connect + optional proxy CONNECT) in ms.
+    /// Zero for reused keep-alive connections.
+    pub fn dial_ms(&self) -> u64 {
+        self.dial_ms
+    }
     /// Take the state stored with this socket by [`Conn::set_session`].
     pub fn take_session(&mut self) -> Option<Session> {
         self.session.take()
