@@ -158,7 +158,7 @@ fn main() {
     let (scheme, origin, path) = parse_url(&url).expect("valid --url");
     let proxy_origin = match proxy_arg.as_deref() {
         Some(raw) => Some(agent_client::parse_http_proxy_url(raw).unwrap_or_else(|| {
-            eprintln!("invalid or unsupported --proxy URL: {raw} (expected http://host:port without credentials)");
+            eprintln!("invalid or unsupported --proxy URL (expected http://host:port without credentials)");
             std::process::exit(2);
         })),
         None => None,
