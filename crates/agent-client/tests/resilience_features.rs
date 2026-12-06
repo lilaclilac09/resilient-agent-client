@@ -1,0 +1,170 @@
+use agent_client::rsi::{JobOutcome, RsiConfig, RsiRunner};
+use agent_client::{test_config, Client, Origin, ProxyMode, Request, Scheme};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, Option<String>)> {
+    let mut r = BufReader::new(stream.try_clone().ok()?);
+    let mut first = String::new();
+    if r.read_line(&mut first).ok()? == 0 {
+        return None;
+    }
+    let mut content_len = 0usize;
+    let mut idem = None;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).ok()? == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        let low = h.to_ascii_lowercase();
+        if let Some(v) = low.strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = low.strip_prefix("x-idempotency-key:") {
+            idem = Some(v.trim().to_string());
+        }
+    }
+    if content_len > 0 {
+        let mut buf = vec![0u8; content_len];
+        let _ = r.read_exact(&mut buf);
+    }
+    Some((first, idem))
+}
+
+#[test]
+fn retries_429_and_503_with_idempotency_key_and_never_retries_400() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicU32::new(0));
+    let seen_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_srv = hits.clone();
+    let keys_srv = seen_keys.clone();
+
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            while let Some((first, idem)) = read_http_request(&mut s) {
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(k) = idem {
+                    keys_srv.lock().unwrap().push(k);
+                }
+                let resp = if first.contains("/bad") {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nbad"
+                } else if n == 1 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy"
+                } else if n == 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwait"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                };
+                if s.write_all(resp.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs2 = logs.clone();
+    let mut cfg = test_config(ProxyMode::Direct);
+    cfg.logger = Some(Arc::new(move |line| {
+        logs2.lock().unwrap().push(line.to_string());
+    }));
+    let client = Client::new(cfg).unwrap();
+    let origin = Origin::new("127.0.0.1", port);
+
+    // 429 -> 503 -> 200 with stable idempotency key
+    let req = Request::post("/execute", b"print(1)".to_vec()).with_idempotency_key("job-123");
+    let resp = client.send(&origin, &req).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.attempts, 3);
+    assert_eq!(resp.body, b"ok");
+    let keys = seen_keys.lock().unwrap().clone();
+    assert_eq!(keys, vec!["job-123", "job-123", "job-123"]);
+
+    // 400 must never be retried
+    let before_bad = hits.load(Ordering::SeqCst);
+    let bad_resp = client
+        .send(&origin, &Request::post("/bad", b"x".to_vec()).with_idempotency_key("job-bad"))
+        .unwrap();
+    assert_eq!(bad_resp.status, 400);
+    assert_eq!(bad_resp.attempts, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), before_bad + 1);
+
+    // Per-stage handshake logs were emitted
+    let all_logs = logs.lock().unwrap();
+    assert!(all_logs.iter().any(|l| l.contains("stage=tcp_connect")));
+    assert!(all_logs.iter().any(|l| l.contains("stage=http_first_response")));
+}
+
+#[test]
+fn rsi_loop_logs_compensates_and_escalates_after_three_failures_without_duplicate_exec() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts_seen = Arc::new(AtomicU32::new(0));
+    let executed_jobs = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let exec_count = Arc::new(AtomicU32::new(0));
+    let a_srv = attempts_seen.clone();
+    let jobs_srv = executed_jobs.clone();
+    let ec_srv = exec_count.clone();
+
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            while let Some((_first, idem)) = read_http_request(&mut s) {
+                let n = a_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                // Fail first 4 attempts with 503 so RSI exhausts 3 retries and escalates on attempt 5.
+                if n <= 4 {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy",
+                    );
+                } else {
+                    let key = idem.unwrap_or_default();
+                    let mut set = jobs_srv.lock().unwrap();
+                    if set.insert(key) {
+                        ec_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+                    );
+                }
+            }
+        }
+    });
+
+    // Set client max_attempts=1 so the RSI loop drives each retry and escalation explicitly.
+    let mut cfg = test_config(ProxyMode::Direct);
+    cfg.max_attempts = 1;
+    let client = Arc::new(Client::new(cfg).unwrap());
+    let runner = RsiRunner::new(
+        client,
+        RsiConfig {
+            max_retries: 3,
+            backoff_base: Duration::from_millis(10),
+            backoff_cap: Duration::from_millis(40),
+            escalation_hold: Duration::from_millis(20),
+        },
+        None,
+    );
+
+    let origin = Origin::new("127.0.0.1", port);
+    let outcome = runner.submit_job(
+        Scheme::Http,
+        &origin,
+        "/execute",
+        b"1+1",
+        "job-escalate-1",
+        "agent-7",
+    );
+
+    assert!(
+        matches!(outcome, JobOutcome::SucceededOnEscalatedPath { .. }),
+        "expected escalated success, got {outcome:?}"
+    );
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1, "must execute only once");
+    let events = runner.events();
+    assert!(events.len() >= 4, "expected immediate log for each failure + escalation");
+    assert!(events.iter().all(|e| e.job_id == "job-escalate-1" && e.agent_id == "agent-7"));
+    assert!(events.iter().any(|e| e.escalation_reason.is_some()));
+}

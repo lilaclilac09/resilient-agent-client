@@ -6,6 +6,8 @@
 //! and when to retry. One `Client` is meant to be shared by every agent
 //! in a process, so the caps bound the whole session, not each agent.
 
+pub mod rsi;
+
 pub use circuit_breaker::{Config as BreakerConfig, Outcome, Registry, State};
 pub use connection_pool::proxy::{parse_http_proxy_url, HttpConnectProxy, NoProxy};
 pub use connection_pool::{
@@ -166,9 +168,13 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
     pub priority: Priority,
     /// Defaults to RFC 9110 §9.2.2 by method.
     pub idempotent: Option<bool>,
+    /// When true, discard any idle reused socket and dial a fresh one
+    /// (used by RSI escalation after repeated failures on a reused path).
+    pub force_fresh: bool,
 }
 
 impl Request {
@@ -177,8 +183,10 @@ impl Request {
             method: "GET".into(),
             path: path.into(),
             body: Vec::new(),
+            headers: Vec::new(),
             priority: Priority::Interactive,
             idempotent: None,
+            force_fresh: false,
         }
     }
     pub fn post(path: &str, body: impl Into<Vec<u8>>) -> Self {
@@ -187,6 +195,21 @@ impl Request {
             body: body.into(),
             ..Self::get(path)
         }
+    }
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+    /// Attach a stable `X-Idempotency-Key` header and mark the request
+    /// idempotent so retries cannot execute the same job twice.
+    pub fn with_idempotency_key(mut self, job_id: impl Into<String>) -> Self {
+        self.headers.push(("X-Idempotency-Key".into(), job_id.into()));
+        self.idempotent = Some(true);
+        self
+    }
+    pub fn force_fresh(mut self, yes: bool) -> Self {
+        self.force_fresh = yes;
+        self
     }
     pub fn background(mut self) -> Self {
         self.priority = Priority::Background;
@@ -209,6 +232,13 @@ pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
     pub attempts: u32,
+    pub retry_after_secs: Option<u64>,
+}
+
+/// HTTP status codes eligible for retry (Step 5: 429 and 502/503/504 only;
+/// never retry other 4xx client errors).
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
 }
 
 #[derive(Debug)]
@@ -361,11 +391,19 @@ impl Client {
         req: &Request,
     ) -> Result<Response, ClientError> {
         let unsafe_token = |s: &str| s.is_empty() || s.bytes().any(|b| b <= b' ' || b == 0x7f);
+        let unsafe_header = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
         if unsafe_token(&req.method) || unsafe_token(&req.path) || unsafe_token(&origin.host) {
             return Err(ClientError::InvalidUrl(format!(
                 "control characters or spaces in method, path or host: {:?} {:?} {:?}",
                 req.method, req.path, origin.host
             )));
+        }
+        for (k, v) in &req.headers {
+            if unsafe_token(k) || unsafe_header(v) {
+                return Err(ClientError::InvalidUrl(format!(
+                    "unsafe header: {k:?}"
+                )));
+            }
         }
         let key = origin.key();
         let idempotent = req.is_idempotent();
@@ -379,22 +417,55 @@ impl Client {
             let mut conn = match self.pool.checkout(origin, req.priority) {
                 Ok(c) => c,
                 Err(PoolError::Connect(e)) if !is_network_error(&e) => {
+                    self.log(|| {
+                        format!(
+                            "stage=tcp_connect origin={key} attempt={} error=\"{e}\"",
+                            attempts + 1
+                        )
+                    });
                     self.breakers.abandon(&key);
                     return Err(ClientError::Pool(PoolError::Connect(e)));
                 }
                 Err(PoolError::Connect(e)) => {
                     attempts += 1;
+                    self.log(|| {
+                        format!(
+                            "stage=tcp_connect origin={key} attempt={attempts} error=\"{e}\""
+                        )
+                    });
                     match self.on_network_error(&key, e, idempotent, attempts) {
                         Ok(()) => continue,
                         Err(err) => return Err(err),
                     }
                 }
                 Err(e) => {
+                    self.log(|| {
+                        format!(
+                            "stage=queue_wait origin={key} attempt={} error=\"{e}\"",
+                            attempts + 1
+                        )
+                    });
                     self.breakers.abandon(&key);
                     return Err(ClientError::Pool(e));
                 }
             };
             let reused = conn.reused();
+            if req.force_fresh && reused && mismatched < self.pool.config().max_per_origin {
+                conn.discard();
+                self.breakers.abandon(&key);
+                mismatched += 1;
+                continue;
+            }
+            if !reused {
+                let dial_ms = conn.dial_ms();
+                let queue_wait_ms = conn.queue_wait().as_millis();
+                self.log(|| {
+                    format!(
+                        "stage=tcp_connect origin={key} attempt={} duration_ms={dial_ms} queue_wait_ms={queue_wait_ms} reused=false",
+                        attempts + 1
+                    )
+                });
+            }
             let session = conn
                 .take_session()
                 .and_then(|s| s.downcast::<rustls::ClientConnection>().ok());
@@ -432,6 +503,7 @@ impl Client {
                 }
             };
             attempts += 1;
+            let t_exchange = Instant::now();
             match exchange(
                 &mut conn,
                 tls.as_mut(),
@@ -439,10 +511,19 @@ impl Client {
                 req,
                 self.config.max_body,
                 self.config.pool.io_timeout,
+                self.config.logger.as_deref(),
+                &key,
+                attempts,
             ) {
                 Ok((resp, keep_alive)) => {
+                    let status = resp.status;
+                    let http_ms = t_exchange.elapsed().as_millis();
+                    self.log(|| {
+                        format!(
+                            "stage=http_first_response origin={key} attempt={attempts} status={status} duration_ms={http_ms} reused={reused}"
+                        )
+                    });
                     self.breakers.record(&key, Outcome::Success);
-                    self.retries.on_success(&key);
                     if keep_alive {
                         if let Some(t) = tls {
                             conn.set_session(Box::new(t));
@@ -451,6 +532,32 @@ impl Client {
                     } else {
                         conn.discard();
                     }
+                    if is_retryable_status(status)
+                        && idempotent
+                        && attempts < self.config.max_attempts
+                    {
+                        match self.retries.on_failure(&key, true, Instant::now()) {
+                            Decision::Retry { after, coalesced } => {
+                                let wait = resp
+                                    .retry_after_secs
+                                    .map(|s| Duration::from_secs(s.min(10)))
+                                    .map(|ra| ra.max(after))
+                                    .unwrap_or(after);
+                                self.log(|| {
+                                    format!(
+                                        "retry origin={key} status={status} after_ms={} coalesced={coalesced}",
+                                        wait.as_millis()
+                                    )
+                                });
+                                std::thread::sleep(wait);
+                                continue;
+                            }
+                            Decision::FailFast(_) => {
+                                return Ok(Response { attempts, ..resp });
+                            }
+                        }
+                    }
+                    self.retries.on_success(&key);
                     return Ok(Response { attempts, ..resp });
                 }
                 Err(Fail::Stale(error)) if reused => {
@@ -638,6 +745,9 @@ fn exchange(
     req: &Request,
     max_body: usize,
     io_timeout: Duration,
+    logger: Option<&(dyn Fn(&str) + Send + Sync)>,
+    key: &str,
+    attempt: u32,
 ) -> Result<(Response, bool), Fail> {
     conn.arm_deadline().map_err(|e| classify(e, true))?;
     let deadline = Instant::now() + conn.remaining();
@@ -647,7 +757,29 @@ fn exchange(
         io: io_timeout,
     };
     match tls {
-        Some(t) => http_exchange(&mut rustls::Stream::new(t, &mut d), origin, req, max_body),
+        Some(t) => {
+            if t.is_handshaking() {
+                let t_tls = Instant::now();
+                while t.is_handshaking() {
+                    if let Err(e) = t.complete_io(&mut d) {
+                        if let Some(log) = logger {
+                            log(&format!(
+                                "stage=tls_handshake origin={key} attempt={attempt} duration_ms={} error=\"{e}\"",
+                                t_tls.elapsed().as_millis()
+                            ));
+                        }
+                        return Err(classify(e, true));
+                    }
+                }
+                if let Some(log) = logger {
+                    log(&format!(
+                        "stage=tls_handshake origin={key} attempt={attempt} duration_ms={}",
+                        t_tls.elapsed().as_millis()
+                    ));
+                }
+            }
+            http_exchange(&mut rustls::Stream::new(t, &mut d), origin, req, max_body)
+        }
         None => http_exchange(&mut d, origin, req, max_body),
     }
 }
@@ -718,13 +850,20 @@ fn http_exchange<S: Read + Write>(
     req: &Request,
     max_body: usize,
 ) -> Result<(Response, bool), Fail> {
-    let head = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
         req.method,
         req.path,
         origin,
         req.body.len()
     );
+    for (k, v) in &req.headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
     s.write_all(head.as_bytes())
         .and_then(|_| s.write_all(&req.body))
         .and_then(|_| s.flush())
@@ -795,6 +934,7 @@ fn http_exchange<S: Read + Write>(
     let mut len: Option<usize> = None;
     let mut chunked = false;
     let mut keep_alive = true;
+    let mut retry_after_secs: Option<u64> = None;
     for _ in 0..MAX_HEADERS {
         let mut h = String::new();
         if read_head_line(&mut r, &mut h).map_err(|e| classify(e, true))? == 0 {
@@ -810,6 +950,7 @@ fn http_exchange<S: Read + Write>(
                         status,
                         body: Vec::new(),
                         attempts: 0,
+                        retry_after_secs,
                     },
                     keep_alive,
                 ));
@@ -840,6 +981,7 @@ fn http_exchange<S: Read + Write>(
                     status,
                     body,
                     attempts: 0,
+                    retry_after_secs,
                 },
                 keep_alive,
             ));
@@ -859,6 +1001,10 @@ fn http_exchange<S: Read + Write>(
                 return Err(invalid_body("unsupported Transfer-Encoding"));
             }
             chunked = true;
+        } else if let Some(v) = lower.strip_prefix("retry-after:") {
+            if let Ok(secs) = v.trim().parse::<u64>() {
+                retry_after_secs = Some(secs);
+            }
         } else if lower.starts_with("connection:") && lower.contains("close") {
             keep_alive = false;
         }
