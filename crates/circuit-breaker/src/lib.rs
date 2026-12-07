@@ -261,6 +261,23 @@ impl CircuitBreaker {
         self.hold
     }
 
+    /// Remaining time until the Open hold expires (`Some(Duration::ZERO)`
+    /// when Half-Open with a probe in flight, `None` when Closed).
+    pub fn remaining_hold(&mut self) -> Option<Duration> {
+        self.refresh();
+        match self.state {
+            State::Closed => None,
+            State::HalfOpen => Some(Duration::ZERO),
+            State::Open => {
+                let rem = self
+                    .opened_at
+                    .map(|at| self.hold.saturating_sub(at.elapsed()))
+                    .unwrap_or(self.hold);
+                Some(rem)
+            }
+        }
+    }
+
     /// Recorded state transitions, in order.
     pub fn events(&self) -> &[Transition] {
         &self.events
@@ -418,6 +435,12 @@ impl Registry {
 
     pub fn state(&self, origin: &str) -> State {
         self.with(origin, |b| b.state())
+    }
+
+    /// Remaining Open hold duration for `origin` (`Some(Duration::ZERO)` if
+    /// Half-Open with a probe in flight, `None` if Closed).
+    pub fn remaining_hold(&self, origin: &str) -> Option<Duration> {
+        self.with(origin, |b| b.remaining_hold())
     }
 
     /// True when every known breaker is Closed. Background work stays
