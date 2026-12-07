@@ -102,6 +102,7 @@ pub struct CircuitBreaker {
     hold: Duration,
     probe_in_flight: bool,
     probe_started: Option<Instant>,
+    timed_out_probe: bool,
     trips: u64,
     rejected: u64,
     half_open_entries: u64,
@@ -124,6 +125,7 @@ impl CircuitBreaker {
             hold: Duration::from_secs(0),
             probe_in_flight: false,
             probe_started: None,
+            timed_out_probe: false,
             trips: 0,
             rejected: 0,
             half_open_entries: 0,
@@ -199,18 +201,19 @@ impl CircuitBreaker {
             (State::Closed, Outcome::NonNetworkError) => {
                 // Neutral: does not count, does not reset.
             }
-            (State::Open, Outcome::Success) => {
-                // An in-flight request or slow half-open probe succeeded:
-                // the network path is healthy, so close the breaker.
+            (State::Open, Outcome::Success) if self.timed_out_probe => {
+                // A slow half-open probe whose probe_timeout elapsed before
+                // the response arrived succeeded: the path is healthy.
                 self.probe_in_flight = false;
                 self.probe_started = None;
+                self.timed_out_probe = false;
                 self.consecutive_failures = 0;
                 self.hold =
                     self.jittered_hold(self.config.open_hold_min, self.config.open_hold_max);
-                self.transition(State::Closed, "in-flight probe succeeded; closing breaker");
+                self.transition(State::Closed, "late half-open probe succeeded; closing breaker");
             }
             (State::Open, _) => {
-                // Non-success while already Open does not re-trip.
+                // Pre-trip responses and non-successes while Open do not cancel cooldown.
             }
         }
     }
@@ -269,6 +272,7 @@ impl CircuitBreaker {
                 if started.elapsed() >= self.config.probe_timeout {
                     self.probe_in_flight = false;
                     self.probe_started = None;
+                    self.timed_out_probe = true;
                     self.hold = std::cmp::min(self.hold * 2, self.config.max_hold);
                     self.transition(State::Open, "half-open probe timed out; hold doubled");
                     self.trips += 1;
@@ -292,6 +296,10 @@ impl CircuitBreaker {
         }
         if to == State::HalfOpen {
             self.half_open_entries += 1;
+            self.timed_out_probe = false;
+        }
+        if to == State::Closed {
+            self.timed_out_probe = false;
         }
         self.state = to;
         self.events.push(Transition {
@@ -601,6 +609,17 @@ mod tests {
             b.current_hold(),
             std::cmp::min(first_hold * 2, Duration::from_secs(5))
         );
+    }
+
+    #[test]
+    fn pre_trip_success_does_not_cancel_open_cooldown() {
+        let mut b = test_breaker();
+        trip(&mut b);
+        assert_eq!(b.state(), State::Open);
+        // A pre-trip request finishing with Success must not cancel the Open cooldown.
+        b.record(Outcome::Success);
+        assert_eq!(b.state(), State::Open);
+        assert!(!b.allow_request());
     }
 
     #[test]
