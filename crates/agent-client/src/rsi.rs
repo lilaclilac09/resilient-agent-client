@@ -76,8 +76,27 @@ impl RsiLogEntry {
             Some(o) => format!("\"{}\"", esc(o)),
             None => "null".to_string(),
         };
+        let rsi_phase = match &self.final_outcome {
+            Some(_) => "re_measure",
+            None => "signal_reward_change",
+        };
+        let signal = format!(
+            "failure_caught_at_{}_attempt_{}",
+            self.stage.as_str(),
+            self.attempt
+        );
+        let reward = format!("stage={} error={}", self.stage.as_str(), self.error);
+        let change = match &self.escalation_reason {
+            Some(r) => format!("{}; escalation={}", self.compensation, r),
+            None => self.compensation.clone(),
+        };
+        let re_measure = match &self.final_outcome {
+            Some(o) => format!("outcome={} attempts={}", o, self.attempt),
+            None => "pending_next_attempt".to_string(),
+        };
         format!(
-            "{{\"type\":\"rsi_event\",\"timestamp_ms\":{},\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempt\":{},\"compensation\":\"{}\",\"escalation_reason\":{},\"final_outcome\":{}}}",
+            "{{\"type\":\"rsi_event\",\"rsi_phase\":\"{}\",\"timestamp_ms\":{},\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempt\":{},\"compensation\":\"{}\",\"escalation_reason\":{},\"final_outcome\":{},\"signal\":\"{}\",\"reward\":\"{}\",\"change\":\"{}\",\"re_measure\":\"{}\"}}",
+            rsi_phase,
             self.timestamp_ms,
             esc(&self.job_id),
             esc(&self.agent_id),
@@ -87,6 +106,10 @@ impl RsiLogEntry {
             esc(&self.compensation),
             esc_reason,
             outcome,
+            esc(&signal),
+            esc(&reward),
+            esc(&change),
+            esc(&re_measure),
         )
     }
 }

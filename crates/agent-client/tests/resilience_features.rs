@@ -167,6 +167,21 @@ fn rsi_loop_logs_compensates_and_escalates_after_three_failures_without_duplicat
     assert!(events.len() >= 4, "expected immediate log for each failure + escalation");
     assert!(events.iter().all(|e| e.job_id == "job-escalate-1" && e.agent_id == "agent-7"));
     assert!(events.iter().any(|e| e.escalation_reason.is_some()));
+    for ev in &events {
+        let line = ev.to_json_line();
+        for key in [
+            "\"stage\":",
+            "\"escalation_reason\":",
+            "\"rsi_phase\":",
+            "\"signal\":",
+            "\"reward\":",
+            "\"change\":",
+            "\"re_measure\":",
+        ] {
+            assert!(line.contains(key), "missing {key} in {line}");
+        }
+    }
+    assert!(events.iter().any(|e| e.to_json_line().contains("\"rsi_phase\":\"re_measure\"")));
 }
 
 #[test]
