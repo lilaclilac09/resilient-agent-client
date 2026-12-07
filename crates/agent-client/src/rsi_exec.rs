@@ -308,7 +308,9 @@ impl RsiExecClient {
                     attempt,
                     &compensated_actions,
                     None,
+                    "job_deadline_exceeded",
                     "retryable_error",
+                    job_start.elapsed().as_secs_f64() * 1000.0,
                 );
                 return JobOutcome::RetryableError {
                     job_id: job_id.to_string(),
@@ -355,7 +357,9 @@ impl RsiExecClient {
                             attempt,
                             &compensated_actions,
                             None,
+                            "resolved_before_escalation_threshold",
                             "success_after_retry",
+                            job_start.elapsed().as_secs_f64() * 1000.0,
                         );
                     }
                     return JobOutcome::Success {
@@ -382,17 +386,23 @@ impl RsiExecClient {
                     let delay = self.full_jitter_delay(attempt);
                     self.total_retried.fetch_add(1, Ordering::Relaxed);
                     self.total_requeued.fetch_add(1, Ordering::Relaxed);
-                    compensated_actions.push(format!(
+                    let change = format!(
                         "requeue_same_idempotency_key_backoff_{}ms",
                         delay.as_millis()
-                    ));
+                    );
+                    compensated_actions.push(change.clone());
                     self.emit(format!(
-                        "{{\"event\":\"rsi_requeue\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"attempt\":{},\"status\":\"retrying\",\"backoff_ms\":{},\"idempotency_key\":\"{}\",\"ts_ms\":{}}}",
+                        "{{\"event\":\"rsi_requeue\",\"rsi_phase\":\"change\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"attempt\":{},\"stage\":\"{}\",\"status\":\"retrying\",\"backoff_ms\":{},\"idempotency_key\":\"{}\",\"signal\":\"retryable_http_{}\",\"reward\":\"{}\",\"change\":\"{}\",\"re_measure\":\"pending_next_attempt\",\"escalation_reason\":\"below_escalation_threshold_attempt_{}\",\"ts_ms\":{}}}",
                         Self::esc(job_id),
                         Self::esc(agent_id),
                         attempt,
+                        stage.as_str(),
                         delay.as_millis(),
                         Self::esc(job_id),
+                        status,
+                        Self::esc(&last_error),
+                        Self::esc(&change),
+                        attempt,
                         Self::now_ms()
                     ));
                     std::thread::sleep(delay);
@@ -401,6 +411,18 @@ impl RsiExecClient {
                     // Non-retryable 4xx (never retry 400/401/403/404/422)
                     let err = format!("non-retryable HTTP {status}: {}", body.chars().take(120).collect::<String>());
                     self.log_failure(job_id, agent_id, Stage::FirstHttpResponse, &err, attempt);
+                    self.log_compensation_final(
+                        job_id,
+                        agent_id,
+                        Stage::FirstHttpResponse,
+                        &err,
+                        attempt,
+                        &compensated_actions,
+                        None,
+                        "non_retryable_client_error",
+                        "non_retryable_error",
+                        job_start.elapsed().as_secs_f64() * 1000.0,
+                    );
                     return JobOutcome::NonRetryableError {
                         job_id: job_id.to_string(),
                         status,
@@ -411,6 +433,18 @@ impl RsiExecClient {
                 Err((stage, err, retryable)) => {
                     self.log_failure(job_id, agent_id, stage, &err, attempt);
                     if !retryable {
+                        self.log_compensation_final(
+                            job_id,
+                            agent_id,
+                            stage,
+                            &err,
+                            attempt,
+                            &compensated_actions,
+                            None,
+                            "non_retryable_transport_error",
+                            "non_retryable_error",
+                            job_start.elapsed().as_secs_f64() * 1000.0,
+                        );
                         return JobOutcome::NonRetryableError {
                             job_id: job_id.to_string(),
                             status: 0,
@@ -424,23 +458,25 @@ impl RsiExecClient {
                     let delay = self.full_jitter_delay(attempt);
                     self.total_retried.fetch_add(1, Ordering::Relaxed);
                     let is_breaker = last_error.contains("circuit open");
-                    if is_breaker {
+                    let change = if is_breaker {
                         self.total_requeued.fetch_add(1, Ordering::Relaxed);
-                        compensated_actions.push(format!(
-                            "requeue_circuit_open_backoff_{}ms",
-                            delay.as_millis()
-                        ));
+                        format!("requeue_circuit_open_backoff_{}ms", delay.as_millis())
                     } else {
-                        compensated_actions.push(format!("retry_jitter_backoff_{}ms", delay.as_millis()));
-                    }
+                        format!("retry_jitter_backoff_{}ms", delay.as_millis())
+                    };
+                    compensated_actions.push(change.clone());
                     self.emit(format!(
-                        "{{\"event\":\"rsi_retry\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"attempt\":{},\"stage\":\"{}\",\"status\":\"retrying\",\"backoff_ms\":{},\"idempotency_key\":\"{}\",\"ts_ms\":{}}}",
+                        "{{\"event\":\"rsi_retry\",\"rsi_phase\":\"change\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"attempt\":{},\"stage\":\"{}\",\"status\":\"retrying\",\"backoff_ms\":{},\"idempotency_key\":\"{}\",\"signal\":\"transport_failure_{}\",\"reward\":\"{}\",\"change\":\"{}\",\"re_measure\":\"pending_next_attempt\",\"escalation_reason\":\"below_escalation_threshold_attempt_{}\",\"ts_ms\":{}}}",
                         Self::esc(job_id),
                         Self::esc(agent_id),
                         attempt,
                         stage.as_str(),
                         delay.as_millis(),
                         Self::esc(job_id),
+                        stage.as_str(),
+                        Self::esc(&last_error),
+                        Self::esc(&change),
+                        attempt,
                         Self::now_ms()
                     ));
                     std::thread::sleep(delay);
@@ -463,12 +499,17 @@ impl RsiExecClient {
         self.total_escalated.fetch_add(1, Ordering::Relaxed);
         compensated_actions.push(format!("escalated:{escalation_path}"));
         self.emit(format!(
-            "{{\"event\":\"rsi_escalation\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"failed_stage\":\"{}\",\"escalation_path\":\"{}\",\"reason\":\"{}\",\"ts_ms\":{}}}",
+            "{{\"event\":\"rsi_escalation\",\"rsi_phase\":\"change\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"failed_stage\":\"{}\",\"escalation_path\":\"{}\",\"escalation_reason\":\"{}\",\"reason\":\"{}\",\"signal\":\"3_consecutive_failures_{}\",\"reward\":\"{}\",\"change\":\"{}\",\"re_measure\":\"pending_escalated_run\",\"ts_ms\":{}}}",
             Self::esc(job_id),
             Self::esc(agent_id),
             failed_stage.as_str(),
+            failed_stage.as_str(),
             escalation_path,
             Self::esc(escalation_reason),
+            Self::esc(escalation_reason),
+            failed_stage.as_str(),
+            Self::esc(&last_error),
+            escalation_path,
             Self::now_ms()
         ));
 
@@ -508,7 +549,9 @@ impl RsiExecClient {
                         attempt,
                         &compensated_actions,
                         Some(escalation_path),
+                        escalation_reason,
                         "success_after_escalation",
+                        job_start.elapsed().as_secs_f64() * 1000.0,
                     );
                     return JobOutcome::Success {
                         job_id: job_id.to_string(),
@@ -544,7 +587,9 @@ impl RsiExecClient {
             attempt,
             &compensated_actions,
             Some(escalation_path),
+            escalation_reason,
             "retryable_error",
+            job_start.elapsed().as_secs_f64() * 1000.0,
         );
         JobOutcome::RetryableError {
             job_id: job_id.to_string(),
@@ -618,12 +663,17 @@ impl RsiExecClient {
 
     fn log_failure(&self, job_id: &str, agent_id: &str, stage: Stage, error: &str, attempt: u32) {
         self.emit(format!(
-            "{{\"event\":\"rsi_failure\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempt\":{},\"ts_ms\":{}}}",
+            "{{\"event\":\"rsi_failure\",\"rsi_phase\":\"signal_reward\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempt\":{},\"signal\":\"immediate_failure_caught_{}\",\"reward\":\"stage={} error={}\",\"change\":\"pending_compensation\",\"re_measure\":\"pending_next_attempt\",\"escalation_reason\":\"attempt_{}_of_{}\",\"ts_ms\":{}}}",
             Self::esc(job_id),
             Self::esc(agent_id),
             stage.as_str(),
             Self::esc(error),
             attempt,
+            stage.as_str(),
+            stage.as_str(),
+            Self::esc(error),
+            attempt,
+            self.config.max_retries,
             Self::now_ms()
         ));
     }
@@ -638,15 +688,21 @@ impl RsiExecClient {
         attempts: u32,
         actions: &[String],
         escalated_to: Option<&'static str>,
+        escalation_reason: &str,
         final_outcome: &str,
+        elapsed_ms: f64,
     ) {
         let joined = actions.join("; ");
         let esc_json = match escalated_to {
             Some(p) => format!("\"{}\"", Self::esc(p)),
             None => "null".to_string(),
         };
+        let re_measure = format!(
+            "outcome={} attempts={} elapsed_ms={:.1}",
+            final_outcome, attempts, elapsed_ms
+        );
         self.emit(format!(
-            "{{\"event\":\"rsi_compensation_final\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempts\":{},\"compensated\":\"{}\",\"escalated_to\":{},\"final_outcome\":\"{}\",\"ts_ms\":{}}}",
+            "{{\"event\":\"rsi_compensation_final\",\"rsi_phase\":\"re_measure\",\"job_id\":\"{}\",\"agent_id\":\"{}\",\"stage\":\"{}\",\"error\":\"{}\",\"attempts\":{},\"compensated\":\"{}\",\"escalated_to\":{},\"escalation_reason\":\"{}\",\"signal\":\"failure_resolved_or_reported_{}\",\"reward\":\"stage={} error={}\",\"change\":\"{}\",\"re_measure\":\"{}\",\"final_outcome\":\"{}\",\"elapsed_ms\":{:.1},\"ts_ms\":{}}}",
             Self::esc(job_id),
             Self::esc(agent_id),
             failed_stage.as_str(),
@@ -654,7 +710,14 @@ impl RsiExecClient {
             attempts,
             Self::esc(&joined),
             esc_json,
+            Self::esc(escalation_reason),
+            failed_stage.as_str(),
+            failed_stage.as_str(),
+            Self::esc(error),
+            Self::esc(&joined),
+            Self::esc(&re_measure),
             Self::esc(final_outcome),
+            elapsed_ms,
             Self::now_ms()
         ));
     }
@@ -858,6 +921,26 @@ mod tests {
             other => panic!("expected escalated Success, got {other:?}"),
         }
         let log_lines = logs.lock().unwrap();
-        assert!(log_lines.iter().any(|l| l.contains("\"event\":\"rsi_escalation\"")));
+        let rsi_events: Vec<&String> = log_lines
+            .iter()
+            .filter(|l| l.contains("\"event\":\"rsi_"))
+            .collect();
+        assert!(!rsi_events.is_empty());
+        assert!(rsi_events.iter().any(|l| l.contains("\"event\":\"rsi_escalation\"")));
+        assert!(rsi_events.iter().any(|l| l.contains("\"rsi_phase\":\"signal_reward\"")));
+        assert!(rsi_events.iter().any(|l| l.contains("\"rsi_phase\":\"change\"")));
+        assert!(rsi_events.iter().any(|l| l.contains("\"rsi_phase\":\"re_measure\"")));
+        for ev in &rsi_events {
+            for required_key in [
+                "\"stage\":",
+                "\"escalation_reason\":",
+                "\"signal\":",
+                "\"reward\":",
+                "\"change\":",
+                "\"re_measure\":",
+            ] {
+                assert!(ev.contains(required_key), "missing {required_key} in {ev}");
+            }
+        }
     }
 }
