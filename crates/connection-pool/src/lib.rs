@@ -103,13 +103,13 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            max_per_origin: 8,
+            max_per_origin: 4,
             global_max: 32,
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(15),
             total_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(20),
-            max_queue_per_origin: 32,
+            max_queue_per_origin: 64,
             queue_timeout: Duration::from_secs(10),
             fd_ceiling: None,
         }

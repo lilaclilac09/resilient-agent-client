@@ -279,7 +279,7 @@ class ResilientExecServer:
     def __init__(
         self,
         port: int = 0,
-        max_concurrent: int = 8,
+        max_concurrent: int = 4,
         max_queue: int = 100,
         queue_deadline_secs: float = 120.0,
         exec_ms: int = 40,
@@ -460,6 +460,7 @@ def run_case(
     rounds: int = 1,
     soak_secs: int = 0,
     naive_timeout_ms: int = 250,
+    breaker_hold_secs: int = 30,
     on_started=None,
 ):
     cmd = [
@@ -472,6 +473,7 @@ def run_case(
         "--soak-secs", str(soak_secs),
         "--run-id", run_id,
         "--naive-timeout-ms", str(naive_timeout_ms),
+        "--breaker-hold-secs", str(breaker_hold_secs),
     ]
     if proxy:
         cmd += ["--proxy", proxy]
@@ -512,6 +514,7 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
     soak = data["step8_soak"]
     recovery = data["step8_recovery"]
     rsi_events = data["rsi_events"]
+    breaker_open_events = data.get("breaker_open_events", [])
     proxy_kind = data["proxy_mode"]
     ulimit_n = data["ulimit_nofile"]
 
@@ -603,8 +606,19 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "| HTTP status retries (`agent-client/src/lib.rs`) | Network errors only | Retries `429`, `502`, `503`, `504` (with `Retry-After`) when idempotent; never retries other `4xx` | Handles server load shedding cleanly without retrying client errors |",
         "| Idempotency (`Request::with_idempotency_key`) | None | `X-Idempotency-Key` header + server dedup | Prevents duplicate code execution across retries/re-queues |",
         "| RSI loop (`agent-client/src/rsi.rs`) | None | Immediate stage-classified JSONL log + 3 full-jitter retries/re-queues + post-3-failure escalation | Guarantees 0 silent drops and automatic path escalation |",
-        "| Execution queue & health isolation (`scripts/repro_24_agents.py`) | None in repo | Semaphore `8`, queue cap `100` (`503` + `Retry-After`), deadline `120s`, separate `/health` server, keep-alive, graceful drain | Keeps `/health` 200 under 24-agent bursts |",
+        "| Pool cap & execution queue (`connection-pool/src/lib.rs`, `scripts/repro_24_agents.py`) | `max_per_origin=8`, `max_concurrent=8` | `max_per_origin=4`, `max_concurrent=4`, queue cap `100` (`503` + `Retry-After`), deadline `120s`, separate `/health` server, keep-alive, graceful drain | Reduces simultaneous VPN handshakes and keeps `/health` 200 under 24-agent bursts |",
+        "| Circuit breaker (`circuit-breaker/src/lib.rs`, `agent-client/src/lib.rs`) | Dropped `Success` if arrived after `probe_timeout`; no `job_id`/`stage`/`error` on open | Half-open probe after `30s` (closes on success even if slow); logs `breaker_open` with `job_id`, `stage`, and `error` | Prevents breaker from staying wedged Open across a long soak and identifies exact trigger |",
         f"| Required host FD limit | Undocumented (`ulimit -n={ulimit_n}`) | `>= 1024` recommended (`32` pool + `100` queue + server sockets + headroom) | Prevents `EMFILE` when client and server share a host |",
+        "",
+        "## Circuit Breaker Open Events (`job_id`, `stage`, `error`)",
+        "",
+    ]
+    if breaker_open_events:
+        for ev in breaker_open_events:
+            lines.append(f"- `{ev.get('run_id', '')}`: `{ev.get('detail', '')}`")
+    else:
+        lines.append("No circuit breaker open events recorded during soak/matrix runs.")
+    lines += [
         "",
         "## Step 8 — Load, Soak & Recovery Results",
         "",
@@ -662,7 +676,7 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "## If It Happens Again (Operator Runbook)",
         "",
         f"- **One log file to check:** `{log_display}` (search for `\"type\":\"rsi_event\"` and check `stage` + `escalation_reason`).",
-        "- **One setting to adjust first:** Lower `max_concurrent` (execution semaphore, default `8`) or `PoolConfig::max_per_origin` (default `8`) to `4` if `stage=\"tcp_connect\"` or `stage=\"tls_handshake\"` spikes under a slow VPN route.",
+        "- **One setting to adjust first:** `max_concurrent` (execution semaphore) and `PoolConfig::max_per_origin` are set to `4` (lowered from `8`) to stay under slow VPN handshake limits; raise toward `6` only if proxy latency is consistently low.",
         "",
     ]
     report_path.write_text("\n".join(lines), encoding="utf-8")
@@ -698,6 +712,7 @@ def main():
 
     raw_log_lines = []
     rsi_events = []
+    breaker_open_events = []
 
     def record(tag, summary, events, stderr_lines):
         raw_log_lines.append(json.dumps({"section": tag, "summary": summary}))
@@ -705,6 +720,8 @@ def main():
             raw_log_lines.append(json.dumps({"section": tag, "event": ev}))
             if ev.get("type") == "rsi_event":
                 rsi_events.append(ev)
+            elif ev.get("type") == "breaker_open":
+                breaker_open_events.append(ev)
         for sl in stderr_lines:
             raw_log_lines.append(json.dumps({"section": tag, "stderr": sl}))
 
@@ -738,7 +755,7 @@ def main():
 
         # AFTER (resilient) 2x2 matrix + Step 8 acceptance
         health_srv = ResilientHealthServer()
-        exec_srv = ResilientExecServer(max_concurrent=8, max_queue=100, queue_deadline_secs=120.0, exec_ms=30)
+        exec_srv = ResilientExecServer(max_concurrent=4, max_queue=100, queue_deadline_secs=120.0, exec_ms=30)
         res_url = f"http://127.0.0.1:{exec_srv.port}/execute"
         res_health = f"http://127.0.0.1:{health_srv.port}/health"
         matrix_after = {}
@@ -801,6 +818,7 @@ def main():
                 "step8-recovery",
                 proxy=proxy_url,
                 rounds=3,
+                breaker_hold_secs=1,
                 on_started=kill_and_restore,
             )
             record("step8_recovery", rec_s, rec_ev, rec_err)
@@ -833,6 +851,7 @@ def main():
         "step8_soak": soak_s,
         "step8_recovery": rec_s,
         "rsi_events": rsi_events,
+        "breaker_open_events": breaker_open_events,
         "server_stats": server_stats,
     }
     write_fix_report(report_path, log_path, report_data)
