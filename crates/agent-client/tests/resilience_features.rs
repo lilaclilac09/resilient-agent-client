@@ -168,3 +168,74 @@ fn rsi_loop_logs_compensates_and_escalates_after_three_failures_without_duplicat
     assert!(events.iter().all(|e| e.job_id == "job-escalate-1" && e.agent_id == "agent-7"));
     assert!(events.iter().any(|e| e.escalation_reason.is_some()));
 }
+
+#[test]
+fn breaker_logs_job_id_stage_and_error_on_open_and_closes_on_half_open_probe() {
+    // Allocate a port that is immediately closed so 5 attempts trip the breaker.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_ref = logs.clone();
+    let mut cfg = test_config(ProxyMode::Direct);
+    cfg.max_attempts = 1;
+    cfg.breaker.failure_threshold = 5;
+    cfg.breaker.open_hold_min = Duration::from_millis(80);
+    cfg.breaker.open_hold_max = Duration::from_millis(80);
+    cfg.breaker.probe_timeout = Duration::from_secs(5);
+    cfg.logger = Some(Arc::new(move |line: &str| {
+        logs_ref.lock().unwrap().push(line.to_string());
+    }));
+    let client = Client::new(cfg).unwrap();
+    let origin = Origin::new("127.0.0.1", port);
+
+    for i in 0..5 {
+        let req = Request::post("/execute", b"1+1".to_vec())
+            .with_idempotency_key(format!("job-trip-{i}"));
+        let err = client.request(Scheme::Http, &origin, &req).unwrap_err();
+        assert!(matches!(err, agent_client::ClientError::Network { .. }));
+    }
+
+    // 6th call while Open must be rejected locally.
+    let open_err = client
+        .request(
+            Scheme::Http,
+            &origin,
+            &Request::post("/execute", b"1+1".to_vec()).with_idempotency_key("job-while-open"),
+        )
+        .unwrap_err();
+    assert!(matches!(open_err, agent_client::ClientError::CircuitOpen { .. }));
+
+    // Verify breaker_open log contains job_id, stage, and error.
+    let joined = logs.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("breaker_open ")
+            && joined.contains("job_id=job-trip-4")
+            && joined.contains("stage=tcp_connect")
+            && joined.contains("error="),
+        "expected breaker_open log with job_id, stage, and error; got:\n{joined}"
+    );
+
+    // Bring a server up on the same port and wait for the open hold to expire.
+    let live = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for mut s in live.incoming().flatten() {
+            if read_http_request(&mut s).is_some() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Half-open probe must succeed and close the breaker for subsequent calls.
+    let probe_resp = client
+        .request(
+            Scheme::Http,
+            &origin,
+            &Request::post("/execute", b"1+1".to_vec()).with_idempotency_key("job-probe"),
+        )
+        .unwrap();
+    assert_eq!(probe_resp.status, 200);
+    assert_eq!(client.breakers().state(&origin.key()), circuit_breaker::State::Closed);
+}
