@@ -239,3 +239,79 @@ fn breaker_logs_job_id_stage_and_error_on_open_and_closes_on_half_open_probe() {
     assert_eq!(probe_resp.status, 200);
     assert_eq!(client.breakers().state(&origin.key()), circuit_breaker::State::Closed);
 }
+
+#[test]
+fn rsi_requeues_through_short_circuit_open_without_spending_retry_budget_and_recovers() {
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+
+    let mut cfg = test_config(ProxyMode::Direct);
+    cfg.max_attempts = 1;
+    cfg.breaker.failure_threshold = 5;
+    cfg.breaker.open_hold_min = Duration::from_millis(120);
+    cfg.breaker.open_hold_max = Duration::from_millis(120);
+    cfg.breaker.probe_timeout = Duration::from_secs(5);
+    // Tiny retry budget: if CircuitOpen spent budget, concurrent waiters would exhaust it.
+    cfg.retry.budget.max_retries = 1;
+    let client = Arc::new(Client::new(cfg).unwrap());
+    let origin = Origin::new("127.0.0.1", port);
+
+    // Trip the breaker with 5 direct failures.
+    for i in 0..5 {
+        let req = Request::post("/execute", b"1+1".to_vec())
+            .with_idempotency_key(format!("trip-{i}"));
+        let _ = client.request(Scheme::Http, &origin, &req);
+    }
+    assert_eq!(client.breakers().state(&origin.key()), circuit_breaker::State::Open);
+
+    // Bring the server back before the 120 ms hold expires.
+    let live = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for mut s in live.incoming().flatten() {
+            while read_http_request(&mut s).is_some() {
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                );
+            }
+        }
+    });
+
+    let runner = Arc::new(RsiRunner::new(
+        client.clone(),
+        RsiConfig {
+            max_retries: 3,
+            backoff_base: Duration::from_millis(50),
+            backoff_cap: Duration::from_millis(500),
+            escalation_hold: Duration::from_millis(100),
+        },
+        None,
+    ));
+
+    // Launch 8 concurrent agents while the breaker is Open; all must requeue and recover.
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let r = runner.clone();
+            let o = origin.clone();
+            std::thread::spawn(move || {
+                r.submit_job(
+                    Scheme::Http,
+                    &o,
+                    "/execute",
+                    b"1+1",
+                    &format!("recover-job-{i}"),
+                    &format!("agent-{i}"),
+                )
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let outcome = h.join().unwrap();
+        assert!(
+            outcome.is_success(),
+            "expected recovery after CircuitOpen requeue, got {outcome:?}"
+        );
+    }
+    assert_eq!(client.breakers().state(&origin.key()), circuit_breaker::State::Closed);
+}
