@@ -1,7 +1,7 @@
 # FIX-REPORT — resilient-agent-client (24-Agent Concurrency & Proxy/VPN Resilience)
 
-Generated programmatically from `tests/load-24-agents.log` on 2026-12-07T08:01:07Z.
-Proxy environment for this run: **Simulated loopback VPN CONNECT proxy (http://127.0.0.1:35595, 120ms handshake delay, 4 slots)**.
+Generated programmatically from `tests/load-24-agents.log` on 2026-12-07T08:03:28Z.
+Proxy environment for this run: **Simulated loopback VPN CONNECT proxy (http://127.0.0.1:36261, 120ms handshake delay, 4 slots)**.
 
 > **Scope & VPN note:** `resilient-agent-client` is a Rust HTTP/1.1 client library, stdio MCP server (`agent-fetch-mcp`), and local loopback harness (it has no production code-execution website). This run used a local loopback execution server + simulated VPN CONNECT proxy because no real VPN (`mihomo` / TUN) exists on this VM. Real VPN-on verification on your machine is run via:
 > `python3 scripts/repro_24_agents.py --vpn-proxy http://127.0.0.1:<mihomo-port> --soak-secs 600`
@@ -21,7 +21,7 @@ Proxy environment for this run: **Simulated loopback VPN CONNECT proxy (http://1
 | Case | Agents | Succeeded | Handshake/Req Failed | Timed Out | Clean Retryable | Conns Opened / Reused | Health Endpoint |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Direct (VPN off) / 2 | 2 | 2/2 | 0 | 0 | 0 | 2 / 0 | UP (1 ok / 0 fail) |
-| Direct (VPN off) / 24 | 24 | 6/24 | 18 | 13 | 0 | 24 / 0 | UP (2 ok / 0 fail) |
+| Direct (VPN off) / 24 | 24 | 6/24 | 18 | 14 | 0 | 24 / 0 | UP (2 ok / 0 fail) |
 | Proxy / 2 | 2 | 2/2 | 0 | 0 | 0 | 2 / 0 | UP (3 ok / 0 fail) |
 | Proxy / 24 | 24 | 8/24 | 16 | 0 | 0 | 24 / 0 | UP (4 ok / 0 fail) |
 
@@ -61,7 +61,7 @@ Proxy environment for this run: **Simulated loopback VPN CONNECT proxy (http://1
 
 ## Circuit Breaker Open Events (`job_id`, `stage`, `error`)
 
-- `step8-recovery`: `breaker_open origin=127.0.0.1:35917 job_id=step8-recovery-a18-r1 stage=tcp_connect trips=1 hold_ms=1000 reason="failure threshold reached" error="proxy closed during CONNECT"`
+- `step8-recovery`: `breaker_open origin=127.0.0.1:41057 job_id=step8-recovery-a3-r0 stage=tcp_connect trips=1 hold_ms=1000 reason="failure threshold reached" error="proxy closed during CONNECT"`
 
 ## Step 8 — Load, Soak & Recovery Results
 
@@ -69,70 +69,58 @@ Proxy environment for this run: **Simulated loopback VPN CONNECT proxy (http://1
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Burst (3x24) | 24 | 72 | 72 | 0 | 0 | 0 | 4 / 68 | 4 / 8 / 4 | 9 / 0 |
 | Soak (60s) | 24 | 7797 | 7797 | 0 | 0 | 0 | 4 / 7793 | 4 / 9 / 4 | 598 / 0 |
-| Recovery (kill/restore) | 24 | 72 | 28 | 0 | 44 | 0 | 8 / 28 | 4 / 8 / 4 | 14 / 0 |
+| Recovery (kill/restore) | 24 | 72 | 72 | 0 | 0 | 0 | 15 / 69 | 4 / 9 / 4 | 28 / 0 |
 
 ### Pass Criteria
 
 - Website / `/health` returns 200 throughout: **PASS** (`health_fail=0` across burst/soak/recovery)
 - 0 handshake crashes and 0 lost agents: **PASS**
-- Connections reused (`reused > 0`): **PASS** (burst=68, soak=7793, recovery=28)
+- Connections reused (`reused > 0`): **PASS** (burst=68, soak=7793, recovery=69)
 - File descriptors return to baseline (no leak): **PASS**
-- Zero duplicate code executions on retry: **PASS** (`unique_executions=7953`, `duplicate_executions=0`)
-- RSI immediate-feedback loop & post-3-failure escalation proven: **PASS** (`rsi_events=68`, `escalations=0`)
+- Zero duplicate code executions on retry: **PASS** (`unique_executions=7993`, `duplicate_executions=0`)
+- RSI immediate-feedback loop & post-3-failure escalation proven: **PASS** (`rsi_events=71`, `escalations=3`)
 - Real VPN-on verification (Step 7): **PENDING MANUAL RUN** on host with Mimoho VPN active (`--vpn-proxy http://127.0.0.1:<port> --soak-secs 600`)
 
 ## Step 5A / Step 9 — RSI Compensation Record (Generated from Logs)
 
 | Job ID | Agent | Failure Stage(s) | Exact Error | Attempts | Compensation & Escalation | Final Outcome |
 | --- | --- | --- | --- | ---: | --- | --- |
-| `step8-recovery-a8-r0` | `agent-8` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 3 | retry 1/3 with full-jitter backoff 103 ms; retry 2/3 with full-jitter backoff 194 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a6-r0` | `agent-6` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 3 | retry 1/3 with full-jitter backoff 98 ms; retry 2/3 with full-jitter backoff 65 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a17-r1` | `agent-17` | `http_first_response, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 2 | retry 1/3 with full-jitter backoff 144 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a21-r0` | `agent-21` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 3 | retry 1/3 with full-jitter backoff 69 ms; retry 2/3 with full-jitter backoff 298 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a18-r1` | `agent-18` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 89 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a15-r2` | `agent-15` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 106 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a20-r0` | `agent-20` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 146 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a9-r0` | `agent-9` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 148 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a17-r2` | `agent-17` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a18-r2` | `agent-18` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a7-r2` | `agent-7` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 70 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a23-r2` | `agent-23` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 114 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a11-r1` | `agent-11` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 40 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a20-r1` | `agent-20` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a20-r2` | `agent-20` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a9-r1` | `agent-9` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a9-r2` | `agent-9` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a11-r2` | `agent-11` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a19-r0` | `agent-19` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 116 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a16-r2` | `agent-16` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 87 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a12-r1` | `agent-12` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 76 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a12-r2` | `agent-12` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a19-r1` | `agent-19` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a19-r2` | `agent-19` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a5-r2` | `agent-5` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 103 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a3-r0` | `agent-3` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 46 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a13-r0` | `agent-13` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 107 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a2-r0` | `agent-2` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 139 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a3-r1` | `agent-3` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a3-r2` | `agent-3` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a21-r1` | `agent-21` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a21-r2` | `agent-21` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a8-r1` | `agent-8` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a8-r2` | `agent-8` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a13-r1` | `agent-13` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a13-r2` | `agent-13` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a14-r2` | `agent-14` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 136 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a4-r1` | `agent-4` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 122 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a1-r2` | `agent-1` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 2 | retry 1/3 with full-jitter backoff 118 ms; circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a2-r1` | `agent-2` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a2-r2` | `agent-2` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a6-r1` | `agent-6` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a6-r2` | `agent-6` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
-| `step8-recovery-a4-r2` | `agent-4` | `queue_wait` | circuit open for 127.0.0.1:35917 | 1 | circuit open; failing fast without spending retry budget | `failed_retryable` |
+| `step8-recovery-a6-r1` | `agent-6` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 5 | retry 1/3 with full-jitter backoff 70 ms; retry 2/3 with full-jitter backoff 72 ms; circuit open; requeued with same job_id after 561 ms without spending retry budget; retry limit reached while circuit open; escalating; escalated path succeeded | Escalation: held 700 ms for breaker/queue recovery and retried with interactive priority after 3 queue_wait failures | `succeeded_on_escalated_path` |
+| `step8-recovery-a9-r1` | `agent-9` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 4 | retry 1/3 with full-jitter backoff 92 ms; retry 2/3 with full-jitter backoff 259 ms; circuit open; requeued with same job_id after 525 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a15-r1` | `agent-15` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 5 | retry 1/3 with full-jitter backoff 65 ms; retry 2/3 with full-jitter backoff 296 ms; circuit open; requeued with same job_id after 667 ms without spending retry budget; retry limit reached while circuit open; escalating; escalated path succeeded | Escalation: held 700 ms for breaker/queue recovery and retried with interactive priority after 3 queue_wait failures | `succeeded_on_escalated_path` |
+| `step8-recovery-a19-r2` | `agent-19` | `http_first_response, tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): closed before response | 5 | retry 1/3 with full-jitter backoff 113 ms; retry 2/3 with full-jitter backoff 113 ms; circuit open; requeued with same job_id after 601 ms without spending retry budget; retry limit reached while circuit open; escalating; escalated path succeeded | Escalation: held 700 ms for breaker/queue recovery and retried with interactive priority after 3 queue_wait failures | `succeeded_on_escalated_path` |
+| `step8-recovery-a3-r0` | `agent-3` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 66 ms; circuit open; requeued with same job_id after 963 ms without spending retry budget; circuit open; requeued with same job_id after 122 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a17-r1` | `agent-17` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 84 ms; circuit open; requeued with same job_id after 995 ms without spending retry budget; circuit open; requeued with same job_id after 196 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a2-r1` | `agent-2` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 45 ms; circuit open; requeued with same job_id after 1039 ms without spending retry budget; circuit open; requeued with same job_id after 197 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a1-r0` | `agent-1` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 64 ms; circuit open; requeued with same job_id after 1093 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a11-r0` | `agent-11` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 145 ms; circuit open; requeued with same job_id after 923 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a22-r1` | `agent-22` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 134 ms; circuit open; requeued with same job_id after 901 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a20-r2` | `agent-20` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 51 ms; circuit open; requeued with same job_id after 1004 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a13-r0` | `agent-13` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 69 ms; circuit open; requeued with same job_id after 787 ms without spending retry budget; circuit open; requeued with same job_id after 105 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a10-r0` | `agent-10` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 104 ms; circuit open; requeued with same job_id after 819 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a5-r0` | `agent-5` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 113 ms; circuit open; requeued with same job_id after 731 ms without spending retry budget; circuit open; requeued with same job_id after 200 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a21-r1` | `agent-21` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 113 ms; circuit open; requeued with same job_id after 685 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a12-r0` | `agent-12` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 107 ms; circuit open; requeued with same job_id after 700 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a16-r0` | `agent-16` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 66 ms; circuit open; requeued with same job_id after 647 ms without spending retry budget; circuit open; requeued with same job_id after 111 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a8-r0` | `agent-8` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 3 | retry 1/3 with full-jitter backoff 121 ms; circuit open; requeued with same job_id after 570 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
+| `step8-recovery-a0-r2` | `agent-0` | `tcp_connect, queue_wait` | network error after 1 attempt(s) (attempts exhausted): proxy closed during CONNECT | 4 | retry 1/3 with full-jitter backoff 147 ms; circuit open; requeued with same job_id after 399 ms without spending retry budget; circuit open; requeued with same job_id after 200 ms without spending retry budget; recovered after requeue with same job_id | `succeeded_after_requeue` |
 
-*(44 failed jobs across 68 recorded RSI events; full raw JSONL in `tests/load-24-agents.log`.)*
+*(19 failed jobs across 71 recorded RSI events; full raw JSONL in `tests/load-24-agents.log`.)*
 
 ## If It Happens Again (Operator Runbook)
 
 - **One log file to check:** `tests/load-24-agents.log` (search for `"type":"rsi_event"` and check `stage` + `escalation_reason`).
 - **One setting to adjust first:** `max_concurrent` (execution semaphore) and `PoolConfig::max_per_origin` are set to `4` (lowered from `8`) to stay under slow VPN handshake limits; raise toward `6` only if proxy latency is consistently low.
+
+## Evidence Closer
+
+```txt
+root cause: During step8-recovery, killing the execution server for 0.9s tripped the circuit breaker (hold=1s), and RsiRunner immediately returned FailedRetryable on ClientError::CircuitOpen without waiting for the short breaker hold to expire or escalating after 3 failures. Rounds 2 and 3 (48/72 jobs) therefore failed immediately at queue_wait before the server restarted and the breaker half-opened.
+files changed: crates/circuit-breaker/src/lib.rs, crates/agent-client/src/rsi.rs, crates/agent-client/tests/resilience_features.rs, tests/load-24-agents.log, FIX-REPORT.md
+checks run: cargo test --workspace (90/90 passed, including rsi_requeues_through_short_circuit_open_without_spending_retry_budget_and_recovers); python3 scripts/repro_24_agents.py --soak-secs 60
+manual QA: Verified burst (72/72 ok, 4 opened / 68 reused, health 9/9), 60s soak (7797/7797 ok, 4 opened / 7793 reused, health 598/598), and kill/restore recovery (72/72 ok, 0 failed_retryable, 0 lost, 71 RSI events, 3 escalations, health 28/28, FD 4->4, 0 duplicate executions across 7993 unique jobs).
+verification: All 90 workspace tests and 60s load/recovery harness passed with no --vpn-proxy flag on Linux loopback; raw JSONL RSI events (signal/reward/change/re_measure + stage + escalation_reason) saved in tests/load-24-agents.log and summarized in FIX-REPORT.md.
+remaining risks: This Linux VM has no MacBook/BaoLianDeng VPN environment, so the exact MacBook + BaoLianDeng VPN run should be re-executed after pull.
+manual steps: On MacBook with BaoLianDeng VPN active, run `git pull origin main && python3 scripts/repro_24_agents.py --soak-secs 60` to confirm 72/72 recovery under real VPN conditions.
+safe to merge: yes after manual env/config step
+```
