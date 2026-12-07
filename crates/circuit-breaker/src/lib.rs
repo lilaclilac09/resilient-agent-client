@@ -102,6 +102,7 @@ pub struct CircuitBreaker {
     hold: Duration,
     probe_in_flight: bool,
     probe_started: Option<Instant>,
+    timed_out_probe: bool,
     trips: u64,
     rejected: u64,
     half_open_entries: u64,
@@ -124,6 +125,7 @@ impl CircuitBreaker {
             hold: Duration::from_secs(0),
             probe_in_flight: false,
             probe_started: None,
+            timed_out_probe: false,
             trips: 0,
             rejected: 0,
             half_open_entries: 0,
@@ -199,8 +201,19 @@ impl CircuitBreaker {
             (State::Closed, Outcome::NonNetworkError) => {
                 // Neutral: does not count, does not reset.
             }
+            (State::Open, Outcome::Success) if self.timed_out_probe => {
+                // A slow half-open probe whose probe_timeout elapsed before
+                // the response arrived succeeded: the path is healthy.
+                self.probe_in_flight = false;
+                self.probe_started = None;
+                self.timed_out_probe = false;
+                self.consecutive_failures = 0;
+                self.hold =
+                    self.jittered_hold(self.config.open_hold_min, self.config.open_hold_max);
+                self.transition(State::Closed, "late half-open probe succeeded; closing breaker");
+            }
             (State::Open, _) => {
-                // Unreachable: no request is allowed while Open.
+                // Pre-trip responses and non-successes while Open do not cancel cooldown.
             }
         }
     }
@@ -259,6 +272,7 @@ impl CircuitBreaker {
                 if started.elapsed() >= self.config.probe_timeout {
                     self.probe_in_flight = false;
                     self.probe_started = None;
+                    self.timed_out_probe = true;
                     self.hold = std::cmp::min(self.hold * 2, self.config.max_hold);
                     self.transition(State::Open, "half-open probe timed out; hold doubled");
                     self.trips += 1;
@@ -282,6 +296,10 @@ impl CircuitBreaker {
         }
         if to == State::HalfOpen {
             self.half_open_entries += 1;
+            self.timed_out_probe = false;
+        }
+        if to == State::Closed {
+            self.timed_out_probe = false;
         }
         self.state = to;
         self.events.push(Transition {
@@ -369,6 +387,29 @@ impl Registry {
 
     pub fn record(&self, origin: &str, outcome: Outcome) {
         self.with(origin, |b| b.record(outcome))
+    }
+
+    /// Record `outcome` and, if this call caused the breaker to open (or
+    /// re-open from Half-Open), return `(trips, current_hold, reason)`.
+    pub fn record_and_check_opened(
+        &self,
+        origin: &str,
+        outcome: Outcome,
+    ) -> Option<(u64, Duration, &'static str)> {
+        self.with(origin, |b| {
+            let trips_before = b.trips();
+            b.record(outcome);
+            if b.trips() > trips_before && b.state == State::Open {
+                let reason = b
+                    .events
+                    .last()
+                    .map(|t| t.reason)
+                    .unwrap_or("failure threshold reached");
+                Some((b.trips(), b.current_hold(), reason))
+            } else {
+                None
+            }
+        })
     }
 
     pub fn abandon(&self, origin: &str) {
@@ -568,6 +609,32 @@ mod tests {
             b.current_hold(),
             std::cmp::min(first_hold * 2, Duration::from_secs(5))
         );
+    }
+
+    #[test]
+    fn pre_trip_success_does_not_cancel_open_cooldown() {
+        let mut b = test_breaker();
+        trip(&mut b);
+        assert_eq!(b.state(), State::Open);
+        // A pre-trip request finishing with Success must not cancel the Open cooldown.
+        b.record(Outcome::Success);
+        assert_eq!(b.state(), State::Open);
+        assert!(!b.allow_request());
+    }
+
+    #[test]
+    fn slow_probe_success_after_probe_timeout_closes_breaker() {
+        let mut b = test_breaker();
+        trip(&mut b);
+        sleep(b.current_hold() + Duration::from_millis(20));
+        assert!(b.allow_request(), "half-open probe allowed");
+        // Probe exceeds probe_timeout so refresh() re-opens the breaker.
+        sleep(Duration::from_millis(250));
+        assert_eq!(b.state(), State::Open);
+        // When the slow probe finally succeeds, the breaker closes instead of staying stuck Open.
+        b.record(Outcome::Success);
+        assert_eq!(b.state(), State::Closed);
+        assert!(b.allow_request());
     }
 
     #[test]
