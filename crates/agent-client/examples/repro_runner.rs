@@ -154,6 +154,9 @@ fn main() {
     let naive_timeout_ms: u64 = parse_arg(&args, "--naive-timeout-ms")
         .and_then(|s| s.parse().ok())
         .unwrap_or(250);
+    let breaker_hold_secs: u64 = parse_arg(&args, "--breaker-hold-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
 
     let (scheme, origin, path) = parse_url(&url).expect("valid --url");
     let proxy_origin = match proxy_arg.as_deref() {
@@ -262,9 +265,12 @@ fn main() {
             Some(p) => ProxyMode::Http(HttpConnectProxy::new(p)),
             None => ProxyMode::Direct,
         };
+        let stdout_lock = Arc::new(Mutex::new(()));
+        let log_stdout = stdout_lock.clone();
+        let log_run_id = run_id.clone();
         let cfg = ClientConfig {
             pool: PoolConfig {
-                max_per_origin: 8,
+                max_per_origin: 4,
                 global_max: 32,
                 connect_timeout: Duration::from_secs(10),
                 io_timeout: Duration::from_secs(15),
@@ -276,10 +282,10 @@ fn main() {
             },
             breaker: BreakerConfig {
                 failure_threshold: 5,
-                open_hold_min: Duration::from_millis(600),
-                open_hold_max: Duration::from_millis(1200),
-                max_hold: Duration::from_secs(5),
-                probe_timeout: Duration::from_secs(5),
+                open_hold_min: Duration::from_secs(breaker_hold_secs),
+                open_hold_max: Duration::from_secs(breaker_hold_secs),
+                max_hold: Duration::from_secs(breaker_hold_secs.max(60)),
+                probe_timeout: Duration::from_secs(30),
             },
             retry: RetryConfig {
                 backoff: agent_client::BackoffConfig {
@@ -295,14 +301,32 @@ fn main() {
             max_body: 1 << 20,
             proxy: proxy_mode,
             tls: Tls::webpki_roots(),
-            logger: Some(Arc::new(|line: &str| {
-                if line.starts_with("breaker ") || line.contains("error=") {
+            logger: Some(Arc::new(move |line: &str| {
+                if line.starts_with("breaker_open ") || line.starts_with("breaker ") {
+                    let esc = |s: &str| {
+                        s.replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r")
+                    };
+                    let kind = if line.starts_with("breaker_open ") {
+                        "breaker_open"
+                    } else {
+                        "breaker_transition"
+                    };
+                    let _g = log_stdout.lock().unwrap();
+                    println!(
+                        "{{\"type\":\"{kind}\",\"run_id\":\"{}\",\"detail\":\"{}\"}}",
+                        esc(&log_run_id),
+                        esc(line)
+                    );
+                } else if line.contains("error=") {
                     eprintln!("client-log: {line}");
                 }
             })),
         };
         let client = Arc::new(Client::new(cfg).expect("build resilient client"));
-        let rsi_log_out = Arc::new(Mutex::new(()));
+        let rsi_log_out = stdout_lock.clone();
         let runner = Arc::new(RsiRunner::new(
             client.clone(),
             RsiConfig {

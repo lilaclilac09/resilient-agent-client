@@ -207,6 +207,12 @@ impl Request {
         self.idempotent = Some(true);
         self
     }
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-idempotency-key"))
+            .map(|(_, v)| v.as_str())
+    }
     pub fn force_fresh(mut self, yes: bool) -> Self {
         self.force_fresh = yes;
         self
@@ -436,7 +442,14 @@ impl Client {
                             "stage=tcp_connect origin={key} attempt={attempts} error=\"{e}\""
                         )
                     });
-                    match self.on_network_error(&key, e, idempotent, attempts) {
+                    match self.on_network_error(
+                        &key,
+                        e,
+                        idempotent,
+                        attempts,
+                        req.idempotency_key(),
+                        "tcp_connect",
+                    ) {
                         Ok(()) => continue,
                         Err(err) => return Err(err),
                     }
@@ -602,7 +615,19 @@ impl Client {
                 }
                 Err(Fail::Stale(e)) | Err(Fail::Network(e)) => {
                     conn.discard();
-                    match self.on_network_error(&key, e, idempotent, attempts) {
+                    let stage = if scheme == Scheme::Https && !reused {
+                        "tls_handshake"
+                    } else {
+                        "http_first_response"
+                    };
+                    match self.on_network_error(
+                        &key,
+                        e,
+                        idempotent,
+                        attempts,
+                        req.idempotency_key(),
+                        stage,
+                    ) {
                         Ok(()) => continue,
                         Err(err) => return Err(err),
                     }
@@ -628,8 +653,20 @@ impl Client {
         error: io::Error,
         idempotent: bool,
         attempts: u32,
+        job_id: Option<&str>,
+        stage: &str,
     ) -> Result<(), ClientError> {
-        self.breakers.record(key, Outcome::NetworkError);
+        if let Some((trips, hold, reason)) =
+            self.breakers.record_and_check_opened(key, Outcome::NetworkError)
+        {
+            let jid = job_id.unwrap_or("unknown");
+            self.log(|| {
+                format!(
+                    "breaker_open origin={key} job_id={jid} stage={stage} trips={trips} hold_ms={} reason=\"{reason}\" error=\"{error}\"",
+                    hold.as_millis()
+                )
+            });
+        }
         if attempts >= self.config.max_attempts {
             return Err(ClientError::Network {
                 error,
