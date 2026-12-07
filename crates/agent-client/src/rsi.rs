@@ -578,6 +578,30 @@ impl RsiRunner {
         };
 
         let esc_attempt = failures + 1;
+        // Avoid spending a shared retry token if the breaker is still Open
+        // (or a half-open probe is still occupying the single probe slot).
+        if matches!(
+            self.client.breakers().state(&origin_key),
+            circuit_breaker::State::Open
+        ) {
+            self.record_event(RsiLogEntry {
+                timestamp_ms: now_ms(),
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                stage: last_stage,
+                error: last_error.clone(),
+                attempt: esc_attempt,
+                compensation: "breaker still open after escalation hold; returning retryable error without spending retry budget".into(),
+                escalation_reason: Some(esc_reason),
+                final_outcome: Some("failed_retryable".into()),
+            });
+            return JobOutcome::FailedRetryable {
+                job_id: job_id.to_string(),
+                stage: last_stage,
+                error: last_error,
+                attempts: esc_attempt,
+            };
+        }
         if !self
             .client
             .retries()
