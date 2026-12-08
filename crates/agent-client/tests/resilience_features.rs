@@ -330,3 +330,198 @@ fn rsi_requeues_through_short_circuit_open_without_spending_retry_budget_and_rec
     }
     assert_eq!(client.breakers().state(&origin.key()), circuit_breaker::State::Closed);
 }
+
+/// Replay helper: 24 agents x 3 rounds = 72 jobs against a loopback server
+/// killed at 0.35s and restarted at 1.25s, with a 1s breaker hold.
+/// Returns (succeeded, failed_retryable, duplicate_executions, requeue_logs).
+fn replay_24_agent_kill_restart(backoff_cap: Duration) -> (usize, usize, usize, Vec<String>) {
+    use std::collections::HashSet;
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let kill_flag = Arc::new(AtomicBool::new(false));
+    let stop_all = Arc::new(AtomicBool::new(false));
+    let seen_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let duplicates = Arc::new(AtomicUsize::new(0));
+
+    let spawn_server = |port: u16,
+                        kill_flag: Arc<AtomicBool>,
+                        stop_all: Arc<AtomicBool>,
+                        seen_ids: Arc<Mutex<HashSet<String>>>,
+                        duplicates: Arc<AtomicUsize>| {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut active: Vec<TcpStream> = Vec::new();
+            while !kill_flag.load(Ordering::SeqCst) && !stop_all.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        if let Ok(clone) = stream.try_clone() {
+                            active.push(clone);
+                        }
+                        let kf = kill_flag.clone();
+                        let sa = stop_all.clone();
+                        let seen = seen_ids.clone();
+                        let dups = duplicates.clone();
+                        std::thread::spawn(move || {
+                            let mut s = stream;
+                            while !kf.load(Ordering::SeqCst) && !sa.load(Ordering::SeqCst) {
+                                let Some((_first_line, idem_key)) = read_http_request(&mut s)
+                                else {
+                                    break;
+                                };
+                                // Simulate ~30ms execution so round 1 finishes near 0.35s.
+                                std::thread::sleep(Duration::from_millis(30));
+                                if kf.load(Ordering::SeqCst) {
+                                    let _ = s.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                if let Some(key) = idem_key {
+                                    let mut guard = seen.lock().unwrap();
+                                    if !guard.insert(key) {
+                                        dups.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                if s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for s in active {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            drop(listener);
+        });
+    };
+
+    // Start initial server instance.
+    spawn_server(
+        port,
+        kill_flag.clone(),
+        stop_all.clone(),
+        seen_ids.clone(),
+        duplicates.clone(),
+    );
+
+    // Kill at 0.35s, restart on the same port at 1.25s (0.9s outage).
+    let kf_ctrl = kill_flag.clone();
+    let sa_ctrl = stop_all.clone();
+    let seen_ctrl = seen_ids.clone();
+    let dups_ctrl = duplicates.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        kf_ctrl.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(900));
+        let new_kill = Arc::new(AtomicBool::new(false));
+        spawn_server(port, new_kill, sa_ctrl, seen_ctrl, dups_ctrl);
+    });
+
+    let mut cfg = test_config(ProxyMode::Direct);
+    cfg.max_attempts = 1;
+    cfg.pool.max_per_origin = 4;
+    cfg.pool.max_queue_per_origin = 64;
+    cfg.breaker.failure_threshold = 5;
+    cfg.breaker.open_hold_min = Duration::from_secs(1);
+    cfg.breaker.open_hold_max = Duration::from_secs(1);
+    cfg.breaker.max_hold = Duration::from_secs(2);
+    cfg.breaker.probe_timeout = Duration::from_secs(5);
+    let client = Arc::new(Client::new(cfg).unwrap());
+    let origin = Origin::new("127.0.0.1", port);
+
+    let requeue_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rl_cb = requeue_logs.clone();
+    let runner = Arc::new(RsiRunner::new(
+        client,
+        RsiConfig {
+            max_retries: 3,
+            backoff_base: Duration::from_millis(80),
+            backoff_cap,
+            escalation_hold: Duration::from_millis(700),
+        },
+        Some(Arc::new(move |line: &str| {
+            if line.contains("requeue") {
+                rl_cb.lock().unwrap().push(line.to_string());
+            }
+        })),
+    ));
+
+    let handles: Vec<_> = (0..24)
+        .map(|a| {
+            let r = runner.clone();
+            let o = origin.clone();
+            std::thread::spawn(move || {
+                let mut ok = 0usize;
+                let mut retryable = 0usize;
+                for round in 0..3 {
+                    let job_id = format!("replay-a{a}-r{round}");
+                    let outcome = r.submit_job(
+                        Scheme::Http,
+                        &o,
+                        "/execute",
+                        b"1+1",
+                        &job_id,
+                        &format!("agent-{a}"),
+                    );
+                    if outcome.is_success() {
+                        ok += 1;
+                    } else if matches!(outcome, JobOutcome::FailedRetryable { .. }) {
+                        retryable += 1;
+                    }
+                }
+                (ok, retryable)
+            })
+        })
+        .collect();
+
+    let mut total_ok = 0usize;
+    let mut total_retryable = 0usize;
+    for h in handles {
+        let (ok, r) = h.join().unwrap();
+        total_ok += ok;
+        total_retryable += r;
+    }
+    stop_all.store(true, Ordering::SeqCst);
+
+    let dups = duplicates.load(Ordering::SeqCst);
+    let logs = requeue_logs.lock().unwrap().clone();
+    (total_ok, total_retryable, dups, logs)
+}
+
+#[test]
+fn regression_24_agents_kill_035s_restart_125s_recovers_72_of_72_and_old_failfast_fails() {
+    // Old behavior (immediate FailedRetryable on CircuitOpen, simulated via backoff_cap=0):
+    // must FAIL to recover all 72 jobs, reproducing the MacBook failure pattern.
+    let (old_ok, old_retryable, _, _) = replay_24_agent_kill_restart(Duration::ZERO);
+    assert!(
+        old_ok < 72 && old_retryable > 0,
+        "expected old immediate-fail-fast behavior to drop recovery jobs, got ok={old_ok}, retryable={old_retryable}"
+    );
+
+    // Fixed behavior (requeue same job_id after remaining_hold + jitter when <= backoff_cap):
+    // must recover 72/72 with 0 failed_retryable, 0 duplicate executions, and logged requeues.
+    let (ok, retryable, dups, logs) = replay_24_agent_kill_restart(Duration::from_millis(1500));
+    assert_eq!(ok, 72, "expected 72/72 recovery, got {ok}/72 (retryable={retryable})");
+    assert_eq!(retryable, 0, "expected 0 failed_retryable, got {retryable}");
+    assert_eq!(dups, 0, "expected 0 duplicate executions, got {dups}");
+    assert!(
+        !logs.is_empty(),
+        "expected logged CircuitOpen requeue events during recovery"
+    );
+}
