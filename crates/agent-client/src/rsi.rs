@@ -261,7 +261,7 @@ impl RsiRunner {
 
             match self.client.request(scheme, origin, &req) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if failures == 0 {
+                    if failures == 0 && !requeued {
                         return JobOutcome::Succeeded {
                             job_id: job_id.to_string(),
                             status: resp.status,
@@ -409,14 +409,13 @@ impl RsiRunner {
                     };
                 }
                 Err(e) => {
-                    failures += 1;
                     let stage = classify_client_error(&e);
                     let err = e.to_string();
                     last_stage = stage;
                     last_error = err.clone();
                     // When the circuit breaker is open (or a half-open probe is
                     // in flight), never spend shared retry budget tokens on local
-                    // breaker rejections. If the remaining hold fits within
+                    // breaker rejections and do not consume ordinary network retries. If the remaining hold fits within
                     // backoff_cap and retries remain, requeue with the same job_id
                     // after the hold expires (+ small jitter so one agent probes
                     // first and closes the breaker for the rest); otherwise fail
@@ -497,6 +496,7 @@ impl RsiRunner {
                             attempts: attempt,
                         };
                     }
+                    failures += 1;
                     let is_queue_or_open = matches!(
                         e,
                         ClientError::Pool(PoolError::QueueFull | PoolError::QueueTimeout)
