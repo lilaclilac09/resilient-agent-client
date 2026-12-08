@@ -63,12 +63,22 @@ fn print_status(reg: &Registry) {
 }
 
 fn tcp_probe(origin: &str) -> Result<(), String> {
-    let addr = origin
-        .parse()
-        .map_err(|e| format!("invalid socket address {origin}: {e}"))?;
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map(|_| ())
-        .map_err(|e| format!("tcp connect failed: {e}"))
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = origin
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {origin}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {origin}"));
+    }
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = format!("tcp connect to {addr} failed: {e}"),
+        }
+    }
+    Err(last_err)
 }
 
 fn run_demo() {
