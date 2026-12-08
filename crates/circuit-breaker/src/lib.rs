@@ -128,6 +128,7 @@ pub struct BreakerSnapshot {
     pub state: State,
     pub consecutive_failures: u32,
     pub remaining_hold_ms: u64,
+    pub current_hold_ms: u64,
     pub last_trip_reason: Option<String>,
     pub last_trip_unix_ms: Option<u128>,
     pub consecutive_failed_probes: u32,
@@ -378,6 +379,7 @@ impl CircuitBreaker {
             state: self.state,
             consecutive_failures: self.consecutive_failures,
             remaining_hold_ms: rem_ms,
+            current_hold_ms: self.hold.as_millis() as u64,
             last_trip_reason: self.last_trip_reason.clone(),
             last_trip_unix_ms: self.last_trip_unix_ms,
             consecutive_failed_probes: self.consecutive_failed_probes,
@@ -658,12 +660,13 @@ impl Registry {
         ev
     }
 
-    /// Persist per-origin breaker snapshots to a tab-separated state file for
-    /// external CLI inspection (`breaker-ctl`).
+    /// Persist per-origin breaker snapshots atomically (write temp + rename)
+    /// to a tab-separated state file for external CLI inspection (`breaker-ctl`).
     pub fn save_state_file(&self, path: &std::path::Path) -> std::io::Result<()> {
         let snaps = self.statuses();
+        let saved_at = now_unix_ms();
         let mut buf = String::from(
-            "# origin\tstate\tconsecutive_failures\tremaining_hold_ms\tlast_trip_unix_ms\tconsecutive_failed_probes\ttrips\tlast_trip_reason\n",
+            "# origin\tstate\tconsecutive_failures\tremaining_hold_ms\tlast_trip_unix_ms\tconsecutive_failed_probes\ttrips\tlast_trip_reason\tsaved_at_unix_ms\tcurrent_hold_ms\n",
         );
         for s in snaps {
             let reason = s
@@ -675,7 +678,7 @@ impl Registry {
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "-".into());
             buf.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 s.origin,
                 s.state.as_str(),
                 s.consecutive_failures,
@@ -683,15 +686,22 @@ impl Registry {
                 trip_ts,
                 s.consecutive_failed_probes,
                 s.trips,
-                reason
+                reason,
+                saved_at,
+                s.current_hold_ms
             ));
         }
-        std::fs::write(path, buf)
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, buf)?;
+        std::fs::rename(&tmp, path)
     }
 
-    /// Load breaker snapshots from a state file written by [`Self::save_state_file`].
+    /// Load breaker snapshots from a state file written by [`Self::save_state_file`],
+    /// accounting for wall-clock time elapsed since the file was saved and
+    /// preserving the backed-off hold duration across Half-Open saves.
     pub fn load_state_file(path: &std::path::Path, config: Config) -> std::io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
+        let now = now_unix_ms();
         let reg = Self::new(config);
         let mut map = reg.breakers.lock().unwrap_or_else(|e| e.into_inner());
         for line in text.lines() {
@@ -710,9 +720,31 @@ impl Registry {
             };
             b.consecutive_failures = parts[2].parse().unwrap_or(0);
             let rem_ms: u64 = parts[3].parse().unwrap_or(0);
+            let saved_at: u128 = parts
+                .get(8)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(now);
+            let saved_hold_ms: Option<u64> = parts.get(9).and_then(|s| s.parse().ok());
+            if let Some(h) = saved_hold_ms {
+                if h > 0 {
+                    b.hold = Duration::from_millis(h);
+                }
+            }
             if b.state == State::Open {
-                b.hold = Duration::from_millis(rem_ms);
-                b.opened_at = Some(Instant::now());
+                let elapsed_ms = now.saturating_sub(saved_at).min(u64::MAX as u128) as u64;
+                if elapsed_ms >= rem_ms {
+                    b.state = State::HalfOpen;
+                    b.opened_at = None;
+                } else {
+                    let left_ms = rem_ms - elapsed_ms;
+                    let total_hold_ms = saved_hold_ms.unwrap_or(rem_ms).max(left_ms);
+                    b.hold = Duration::from_millis(total_hold_ms);
+                    let already_elapsed = Duration::from_millis(total_hold_ms - left_ms);
+                    b.opened_at = Instant::now().checked_sub(already_elapsed).or_else(|| {
+                        b.hold = Duration::from_millis(left_ms);
+                        Some(Instant::now())
+                    });
+                }
             }
             b.last_trip_unix_ms = if parts[4] == "-" {
                 None
