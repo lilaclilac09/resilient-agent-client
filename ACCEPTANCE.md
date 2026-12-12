@@ -9,7 +9,7 @@ Sources:
 - [aileen_machina_01/QA.md](https://github.com/lilaclilac09/aileen_machina_01/blob/main/QA.md) and [.github/pull_request_template.md](https://github.com/lilaclilac09/aileen_machina_01/blob/main/.github/pull_request_template.md)
 - [polar-lab/.cursor/rules/ship-visible-mvp.mdc](https://github.com/lilaclilac09/polar-lab/blob/main/.cursor/rules/ship-visible-mvp.mdc)
 
-Machine check: `python scripts/check_acceptance.py` runs on every PR (`.github/workflows/acceptance.yml`) and fails when the PR body misses the evidence closer or a closer field uses a forbidden claim ("should work", "should be fixed", "looks good", "应该好了", "差不多好了").
+Every PR runs [Aileen's shared acceptance check](https://github.com/lilaclilac09/aileen_machina_01/blob/main/ops/acceptance/ACCEPTANCE.md). The `evidence-closer` job in `.github/workflows/acceptance.yml` also runs `python scripts/check_acceptance.py` to enforce this repository's stricter §8 format and forbidden claims ("should work", "should be fixed", "looks good", "应该好了", "差不多好了").
 
 ## 1. Workflow — `AGENTS.md`, `senior-engineer-loop.mdc`
 
