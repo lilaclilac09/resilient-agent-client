@@ -247,19 +247,21 @@ impl RsiRunner {
         let origin_key = origin.key();
         let mut rng = seed_for(job_id, agent_id);
         let mut failures = 0u32;
+        let mut circuit_requeues = 0u32;
         let mut requeued = false;
         let mut last_stage = FailureStage::Execution;
         let mut last_error = String::new();
+        let mut attempt = 0u32;
 
-        // Initial attempt + up to `max_retries` retries = max_retries + 1 attempts.
-        for attempt in 1..=(self.config.max_retries + 1) {
+        loop {
+            attempt += 1;
             let req = Request::post(path, body.to_vec())
                 .with_idempotency_key(job_id)
                 .with_header("X-Agent-Id", agent_id);
 
             match self.client.request(scheme, origin, &req) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if failures == 0 {
+                    if failures == 0 && !requeued {
                         return JobOutcome::Succeeded {
                             job_id: job_id.to_string(),
                             status: resp.status,
@@ -407,14 +409,13 @@ impl RsiRunner {
                     };
                 }
                 Err(e) => {
-                    failures += 1;
                     let stage = classify_client_error(&e);
                     let err = e.to_string();
                     last_stage = stage;
                     last_error = err.clone();
                     // When the circuit breaker is open (or a half-open probe is
                     // in flight), never spend shared retry budget tokens on local
-                    // breaker rejections. If the remaining hold fits within
+                    // breaker rejections and do not consume ordinary network retries. If the remaining hold fits within
                     // backoff_cap and retries remain, requeue with the same job_id
                     // after the hold expires (+ small jitter so one agent probes
                     // first and closes the breaker for the rest); otherwise fail
@@ -425,38 +426,40 @@ impl RsiRunner {
                             .breakers()
                             .remaining_hold(&origin_key)
                             .unwrap_or(Duration::ZERO);
-                        if failures <= self.config.max_retries && rem <= self.config.backoff_cap {
-                            let jitter_ms = if rem.is_zero() {
-                                // Half-open probe already in flight: brief jittered
-                                // pause for the probe to close the breaker.
-                                80 + (next_u64(&mut rng) % 140)
-                            } else {
-                                // Stagger wakeups after the hold expires so one
-                                // agent probes first and closes the breaker.
-                                20 + (next_u64(&mut rng) % 180)
-                            };
-                            let wait = rem + Duration::from_millis(jitter_ms);
-                            requeued = true;
-                            self.record_event(RsiLogEntry {
-                                timestamp_ms: now_ms(),
-                                job_id: job_id.to_string(),
-                                agent_id: agent_id.to_string(),
-                                stage,
-                                error: err,
-                                attempt,
-                                compensation: format!(
-                                    "circuit open; requeued with same job_id after {} ms without spending retry budget",
-                                    wait.as_millis()
-                                ),
-                                escalation_reason: None,
-                                final_outcome: None,
-                            });
-                            std::thread::sleep(wait);
-                            continue;
-                        }
                         if rem <= self.config.backoff_cap {
-                            // Retry limit reached while breaker hold is short:
-                            // escalate to the post-3-failure recovery path.
+                            if circuit_requeues < 3 {
+                                circuit_requeues += 1;
+                                let jitter_ms = if rem.is_zero() {
+                                    // Half-open probe already in flight: brief jittered
+                                    // pause for the probe to close the breaker.
+                                    80 + (next_u64(&mut rng) % 140)
+                                } else {
+                                    // Stagger wakeups after the hold expires so one
+                                    // agent probes first and closes the breaker.
+                                    20 + (next_u64(&mut rng) % 180)
+                                };
+                                let wait = rem + Duration::from_millis(jitter_ms);
+                                requeued = true;
+                                self.record_event(RsiLogEntry {
+                                    timestamp_ms: now_ms(),
+                                    job_id: job_id.to_string(),
+                                    agent_id: agent_id.to_string(),
+                                    stage,
+                                    error: err,
+                                    attempt,
+                                    compensation: format!(
+                                        "circuit open; requeue {}/3 with same job_id after {} ms without spending retry budget",
+                                        circuit_requeues,
+                                        wait.as_millis()
+                                    ),
+                                    escalation_reason: None,
+                                    final_outcome: None,
+                                });
+                                std::thread::sleep(wait);
+                                continue;
+                            }
+                            // 3 CircuitOpen requeues exhausted while hold is short:
+                            // escalate to the post-requeue recovery path.
                             self.record_event(RsiLogEntry {
                                 timestamp_ms: now_ms(),
                                 job_id: job_id.to_string(),
@@ -464,7 +467,8 @@ impl RsiRunner {
                                 stage,
                                 error: err,
                                 attempt,
-                                compensation: "retry limit reached while circuit open; escalating".into(),
+                                compensation:
+                                    "circuit open requeue limit (3/3) reached; escalating".into(),
                                 escalation_reason: None,
                                 final_outcome: None,
                             });
@@ -477,8 +481,11 @@ impl RsiRunner {
                             stage,
                             error: err.clone(),
                             attempt,
-                            compensation:
-                                "circuit open; failing fast without spending retry budget".into(),
+                            compensation: format!(
+                                "circuit open (long hold {} ms > backoff_cap {} ms); failing fast without spending retry budget",
+                                rem.as_millis(),
+                                self.config.backoff_cap.as_millis()
+                            ),
                             escalation_reason: None,
                             final_outcome: Some("failed_retryable".into()),
                         });
@@ -489,6 +496,7 @@ impl RsiRunner {
                             attempts: attempt,
                         };
                     }
+                    failures += 1;
                     let is_queue_or_open = matches!(
                         e,
                         ClientError::Pool(PoolError::QueueFull | PoolError::QueueTimeout)
@@ -499,6 +507,34 @@ impl RsiRunner {
                             .retries()
                             .try_spend_immediate(&origin_key, Instant::now())
                         {
+                            // If the breaker just opened with a short hold while this
+                            // request was in flight, requeue behind the hold without
+                            // spending retry budget instead of failing immediately.
+                            if let Some(rem) = self.client.breakers().remaining_hold(&origin_key) {
+                                if rem <= self.config.backoff_cap && circuit_requeues < 3 {
+                                    circuit_requeues += 1;
+                                    let jitter_ms = 20 + (next_u64(&mut rng) % 180);
+                                    let wait = rem + Duration::from_millis(jitter_ms);
+                                    requeued = true;
+                                    self.record_event(RsiLogEntry {
+                                        timestamp_ms: now_ms(),
+                                        job_id: job_id.to_string(),
+                                        agent_id: agent_id.to_string(),
+                                        stage,
+                                        error: err,
+                                        attempt,
+                                        compensation: format!(
+                                            "breaker open during retry budget exhaustion; requeue {}/3 with same job_id after {} ms without spending retry budget",
+                                            circuit_requeues,
+                                            wait.as_millis()
+                                        ),
+                                        escalation_reason: None,
+                                        final_outcome: None,
+                                    });
+                                    std::thread::sleep(wait);
+                                    continue;
+                                }
+                            }
                             self.record_event(RsiLogEntry {
                                 timestamp_ms: now_ms(),
                                 job_id: job_id.to_string(),
@@ -600,7 +636,7 @@ impl RsiRunner {
             }
         };
 
-        let esc_attempt = failures + 1;
+        let esc_attempt = attempt + 1;
         // Avoid spending a shared retry token if the breaker is still Open
         // (or a half-open probe is still occupying the single probe slot).
         if matches!(
