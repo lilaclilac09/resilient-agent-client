@@ -65,6 +65,34 @@ resilient-agent-client/
 
 ## Harness
 
+### 24-agent local replay
+
+From the repository root with Rust/Cargo and Python 3.10+, leave the system
+VPN as configured. With no `--vpn-proxy`, this tests a simulated CONNECT
+proxy and loopback server, **not** whether a VPN carries external traffic.
+The second run starts only if the first passes:
+
+```sh
+python3 scripts/repro_24_agents.py --soak-secs 60 &&
+python3 scripts/repro_24_agents.py --soak-secs 600
+```
+
+For an explicit proxy, add `--vpn-proxy http://127.0.0.1:PORT` to both
+commands, replacing `PORT` with the HTTP/mixed port from your VPN settings.
+Do not assume port 7890. The proxy must support CONNECT to loopback.
+A failed preflight stops before load, with no direct fallback.
+
+Cargo checks the runner against the current sources on every invocation.
+Exit `0` requires every resilient job to succeed, including all 72 recovery
+jobs, plus the health, reuse, FD, duplicate and RSI checks. Exit `1` signals
+failed acceptance; `2` indicates bad arguments or proxy preflight failure.
+Each completed run replaces `tests/load-24-agents.log` and `FIX-REPORT.md`;
+`tests/load-24-agents.log.tsv` appends one row per run, including failed
+preflights. Use `--log` and `--report` for alternate paths; the history
+follows the log path with `.tsv` appended.
+
+### Other harnesses
+
 - `harness/proxy-flapper` — timed kill of a loopback server manufactures
   proxy flapping (ECONNREFUSED / TCP RST); a breaker-gated client loop
   asserts the breaker trips, rejects with zero socket cost while Open,
