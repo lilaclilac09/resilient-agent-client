@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -775,8 +776,9 @@ def main():
     log_path.parent.mkdir(parents=True, exist_ok=True)
     report_path = Path(args.report)
     history = log_path.with_name(log_path.name + ".tsv")
-    if len({p.resolve() for p in (log_path, report_path, history)}) != 3:
-        parser.error("log, report and history paths must be distinct")
+    for a, b in combinations((log_path, report_path, history), 2):
+        if a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b)):
+            parser.error("log, report and history paths must be distinct")
 
     route = "explicit proxy" if args.vpn_proxy is not None else "simulated loopback"
     try:

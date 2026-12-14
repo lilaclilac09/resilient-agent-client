@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -41,6 +42,17 @@ class ReplayTests(unittest.TestCase):
             build.side_effect = subprocess.CalledProcessError(1, "cargo")
             with self.assertRaises(subprocess.CalledProcessError):
                 replay.build_runner()
+
+    def test_report_cannot_overwrite_hard_linked_history(self):
+        history = Path(str(self.log) + ".tsv")
+        history.write_text("previous run\n")
+        os.link(history, self.report)
+        with patch.object(sys, "argv", self.args), patch.object(replay, "build_runner") as build, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            replay.main()
+        self.assertEqual(error.exception.code, 2)
+        build.assert_not_called()
+        self.assertEqual(history.read_text(), "previous run\n")
 
     def test_bad_proxy_stops_before_load_and_preserves_history(self):
         self.report.write_text("previous run")
