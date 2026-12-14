@@ -15,8 +15,8 @@ report as simulated-VPN / loopback-only.
 """
 
 import argparse
+import csv
 import json
-import os
 import resource
 import select
 import socket
@@ -26,9 +26,9 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RUNNER_BIN = REPO_ROOT / "target" / "release" / "examples" / "repro_runner"
 DEFAULT_LOG = REPO_ROOT / "tests" / "load-24-agents.log"
 DEFAULT_REPORT = REPO_ROOT / "FIX-REPORT.md"
 
@@ -213,6 +213,7 @@ class ResilientHealthServer:
     """Isolated website /health endpoint completely off the code-execution queue."""
 
     def __init__(self):
+        self.received_health = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -240,7 +241,9 @@ class ResilientHealthServer:
                 req = _recv_http_request(conn)
                 if not req:
                     break
-                _, _, headers, _ = req
+                method, path, headers, _ = req
+                if method == "GET" and path == "/health":
+                    self.received_health.set()
                 body = b'{"status":"ok","isolated":true}'
                 close = "close" in headers.get("connection", "").lower()
                 conn_hdr = "close" if close else "keep-alive"
@@ -450,7 +453,48 @@ class ResilientExecServer:
         self.kill_now()
 
 
+def build_runner() -> Path:
+    # A binary left over from a previous checkout need not match the Rust sources.
+    build = subprocess.run(
+        ["cargo", "build", "--locked", "--release", "-p", "agent-client",
+         "--example", "repro_runner", "--message-format=json-render-diagnostics"],
+        cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, check=True,
+    )
+    for line in build.stdout.splitlines():
+        msg = json.loads(line)
+        if msg.get("executable") and msg["target"]["name"] == "repro_runner":
+            return Path(msg["executable"])
+    raise RuntimeError("Cargo did not produce repro_runner")
+
+
+def check_proxy(runner: Path, proxy: str):
+    try:
+        url = urlsplit(proxy)
+        if (not proxy.startswith("http://") or not url.hostname or not url.port
+                or url.username is not None or url.path not in ("", "/")
+                or url.query or url.fragment or any(c.isspace() for c in proxy)):
+            raise ValueError
+    except ValueError:
+        raise ValueError("expected http://host:port without credentials") from None
+
+    health = ResilientHealthServer()
+    try:
+        check = subprocess.run(
+            [str(runner), "--mode", "proxy-check", "--proxy", proxy,
+             "--url", f"http://127.0.0.1:{health.port}/health"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if check.returncode or not health.received_health.is_set():
+            reason = check.stderr.strip() or "health request did not reach the loopback server"
+            raise ValueError(f"CONNECT via {url.hostname}:{url.port}: {reason}")
+    except subprocess.TimeoutExpired:
+        raise ValueError("loopback CONNECT health check timed out") from None
+    finally:
+        health.close()
+
+
 def run_case(
+    runner: Path,
     mode: str,
     url: str,
     health_url: str,
@@ -464,7 +508,7 @@ def run_case(
     on_started=None,
 ):
     cmd = [
-        str(RUNNER_BIN),
+        str(runner),
         "--mode", mode,
         "--url", url,
         "--health-url", health_url,
@@ -480,7 +524,12 @@ def run_case(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if on_started is not None:
         threading.Thread(target=on_started, daemon=True).start()
-    stdout, stderr = proc.communicate(timeout=max(120, soak_secs + 120))
+    try:
+        stdout, stderr = proc.communicate(timeout=max(120, soak_secs + 120))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError(f"runner timed out ({run_id})") from None
     if proc.returncode != 0:
         raise RuntimeError(f"runner failed ({run_id}): rc={proc.returncode}\n{stderr}")
     events = []
@@ -506,7 +555,16 @@ def _display_path(p: Path) -> str:
         return str(p)
 
 
-def write_fix_report(report_path: Path, log_path: Path, data: dict):
+def complete(s: dict) -> bool:
+    return (
+        s["succeeded"] == s["total_submitted"] > 0
+        and (s["soak_secs"] > 0 or s["total_submitted"] == s["agents"] * s["rounds"])
+        and all(s[k] == 0 for k in ("failed_retryable", "failed_non_retryable", "timed_out",
+                                     "handshake_failed", "lost_agents"))
+    )
+
+
+def write_fix_report(report_path: Path, log_path: Path, data: dict) -> bool:
     log_display = _display_path(log_path)
     before = data["matrix_before"]
     after = data["matrix_after"]
@@ -528,13 +586,15 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
 
     # Pass criteria checks computed strictly from observed logs
     all_step8 = [burst, soak, recovery]
+    crit_complete = all(complete(s) for s in all_step8)
+    crit_matrix = all(complete(s) for s in after.values())
     crit_health = all(s["health_fail"] == 0 and s["health_ok"] > 0 for s in all_step8)
     crit_no_lost = all(s["handshake_failed"] == 0 and s["lost_agents"] == 0 for s in all_step8)
     crit_reused = all(s["connections_reused"] > 0 for s in all_step8)
-    crit_fd = all(s["fd_end"] <= s["fd_start"] + 4 for s in all_step8)
+    crit_fd = all(s["fd_start"] > 0 and 0 < s["fd_end"] <= s["fd_start"] + 4 for s in all_step8)
     crit_no_dup = data["server_stats"]["duplicate_executions"] == 0
     crit_rsi = (
-        len(rsi_events) > 0
+        recovery["rsi_events"] > 0 and len(rsi_events) > 0
         and all(e.get("job_id") and e.get("stage") and e.get("error") and e.get("compensation") for e in rsi_events)
         and all(
             e.get("final_outcome") in (
@@ -548,14 +608,17 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         )
     )
 
+    passed = all((crit_complete, crit_matrix, crit_health, crit_no_lost, crit_reused,
+                  crit_fd, crit_no_dup, crit_rsi))
     lines = [
         "# FIX-REPORT — resilient-agent-client (24-Agent Concurrency & Proxy/VPN Resilience)",
         "",
         f"Generated programmatically from `{log_display}` on {data['measured_at']}.",
         f"Proxy environment for this run: **{proxy_kind}**.",
         "",
-        "> **Scope & VPN note:** `resilient-agent-client` is a Rust HTTP/1.1 client library, stdio MCP server (`agent-fetch-mcp`), and local loopback harness (it has no production code-execution website). This run used a local loopback execution server + simulated VPN CONNECT proxy because no real VPN (`mihomo` / TUN) exists on this VM. Real VPN-on verification on your machine is run via:",
-        "> `python3 scripts/repro_24_agents.py --vpn-proxy http://127.0.0.1:<mihomo-port> --soak-secs 600`",
+        f"**Overall: {'PASS' if passed else 'FAIL'}**",
+        "> LOCAL ONLY: The execution endpoint and isolated health server run on loopback. "
+        "This cannot verify a system-wide VPN route. Use --vpn-proxy only with a confirmed HTTP CONNECT listener.",
         "",
         "## Step 0 — Scope Lock & Inventory (Pre-Change Baseline)",
         "",
@@ -571,8 +634,8 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "",
         "| Case | Agents | Succeeded | Handshake/Req Failed | Timed Out | Clean Retryable | Conns Opened / Reused | Health Endpoint |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-        mrow("Direct (VPN off) / 2", before["direct_2"]),
-        mrow("Direct (VPN off) / 24", before["direct_24"]),
+        mrow("Direct loopback / 2", before["direct_2"]),
+        mrow("Direct loopback / 24", before["direct_24"]),
         mrow("Proxy / 2", before["proxy_2"]),
         mrow("Proxy / 24", before["proxy_24"]),
         "",
@@ -580,19 +643,19 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "",
         "| Case | Agents | Succeeded | Handshake/Req Failed | Timed Out | Clean Retryable | Conns Opened / Reused | Health Endpoint |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-        mrow("Direct (VPN off) / 2", after["direct_2"]),
-        mrow("Direct (VPN off) / 24", after["direct_24"]),
+        mrow("Direct loopback / 2", after["direct_2"]),
+        mrow("Direct loopback / 24", after["direct_24"]),
         mrow("Proxy / 2", after["proxy_2"]),
         mrow("Proxy / 24", after["proxy_24"]),
         "",
         "### Diagnosis (from observed failure stages)",
         "",
-        f"- **Stage failing first in `before/proxy_24`:** `{json.dumps(before['proxy_24']['failure_stages'])}` — at 24 concurrent agents through the proxy, unpooled connections each open a fresh TCP + CONNECT handshake simultaneously (`connections_opened={before['proxy_24']['connections_opened']}`, `connections_reused={before['proxy_24']['connections_reused']}`), exceeding the short global timeout (`250 ms`).",
-        f"- **At 2 agents (`before/proxy_2`):** `{before['proxy_2']['succeeded']}/{before['proxy_2']['total_submitted']}` succeeded (`handshake_failed={before['proxy_2']['handshake_failed']}`), confirming this is a concurrency + proxy latency cascade rather than a single-request bug.",
+        f"- **Failure stages in `before/proxy_24`:** `{json.dumps(before['proxy_24']['failure_stages'])}` with a 250 ms timeout.",
+        f"- **At 2 agents (`before/proxy_2`):** `{before['proxy_2']['succeeded']}/{before['proxy_2']['total_submitted']}` succeeded (`handshake_failed={before['proxy_2']['handshake_failed']}`).",
         "- **Checklist of causes:**",
-        f"  1. *No connection reuse:* **Confirmed** in naive baseline (`reused=0`, `opened={before['proxy_24']['connections_opened']}`). Fixed in resilient mode (`reused={after['proxy_24']['connections_reused']}`).",
-        f"  2. *FD exhaustion:* **Ruled out** on this host (`ulimit -n={ulimit_n}`, `fd_peak={before['proxy_24']['fd_peak']}`), and verified no leak in resilient runs (`fd_start={burst['fd_start']} -> fd_end={burst['fd_end']}`).",
-        f"  3. *Unbounded concurrency starving `/health`:* {'**Confirmed**' if before['proxy_24']['health_fail'] > 0 else 'Not triggered in this short loopback burst'} (`health_fail={before['proxy_24']['health_fail']}`); prevented structurally by isolating `/health` off the execution queue (`health_fail=0` across all Step 8 runs).",
+        f"  1. *Connection reuse:* naive `{before['proxy_24']['connections_reused']}`, resilient `{after['proxy_24']['connections_reused']}`.",
+        f"  2. *File descriptors:* `ulimit -n={ulimit_n}`, naive `fd_peak={before['proxy_24']['fd_peak']}`, burst `fd_start={burst['fd_start']} -> fd_end={burst['fd_end']}`.",
+        f"  3. *Health failures:* naive proxy burst `{before['proxy_24']['health_fail']}`, isolated health during Step 8 `{sum(s['health_fail'] for s in all_step8)}`.",
         "  4. *Retry storm:* Mitigated by per-job exponential backoff with full random jitter + circuit breaker + retry budget.",
         "  5. *Parallel DNS lookups through VPN:* Mitigated by 60 s TTL `DnsCache` + Happy Eyeballs fallback in `crates/connection-pool/src/dns.rs`.",
         "  6. *Single short global timeout:* Replaced by bounded per-stage timeouts (`connect_timeout=10s`, `io_timeout=15s`, `total_timeout=30s`, `queue_timeout=30s`).",
@@ -630,13 +693,14 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "",
         "### Pass Criteria",
         "",
-        f"- Website / `/health` returns 200 throughout: **{'PASS' if crit_health else 'FAIL'}** (`health_fail=0` across burst/soak/recovery)",
+        f"- Resilient matrix completed: **{'PASS' if crit_matrix else 'FAIL'}**",
+        f"- All burst, soak and recovery jobs succeeded: **{'PASS' if crit_complete else 'FAIL'}**",
+        f"- Isolated `/health` returns 200 throughout: **{'PASS' if crit_health else 'FAIL'}**",
         f"- 0 handshake crashes and 0 lost agents: **{'PASS' if crit_no_lost else 'FAIL'}**",
         f"- Connections reused (`reused > 0`): **{'PASS' if crit_reused else 'FAIL'}** (burst={burst['connections_reused']}, soak={soak['connections_reused']}, recovery={recovery['connections_reused']})",
         f"- File descriptors return to baseline (no leak): **{'PASS' if crit_fd else 'FAIL'}**",
         f"- Zero duplicate code executions on retry: **{'PASS' if crit_no_dup else 'FAIL'}** (`unique_executions={data['server_stats']['unique_executions']}`, `duplicate_executions={data['server_stats']['duplicate_executions']}`)",
-        f"- RSI immediate-feedback loop & post-3-failure escalation proven: **{'PASS' if crit_rsi else 'FAIL'}** (`rsi_events={len(rsi_events)}`, `escalations={sum(1 for e in rsi_events if e.get('escalation_reason'))}`)",
-        f"- Real VPN-on verification (Step 7): **PENDING MANUAL RUN** on host with Mimoho VPN active (`--vpn-proxy http://127.0.0.1:<port> --soak-secs 600`)",
+        f"- Recovery RSI events recorded and fields checked: **{'PASS' if crit_rsi else 'FAIL'}** (`rsi_events={len(rsi_events)}`, `escalations={sum(1 for e in rsi_events if e.get('escalation_reason'))}`)",
         "",
         "## Step 5A / Step 9 — RSI Compensation Record (Generated from Logs)",
         "",
@@ -680,36 +744,73 @@ def write_fix_report(report_path: Path, log_path: Path, data: dict):
         "",
     ]
     report_path.write_text("\n".join(lines), encoding="utf-8")
+    return passed
+
+
+def append_history(path: Path, route: str, seconds: int, result: str, notes: str,
+                   soak=None, server=None):
+    with path.open("a", encoding="utf-8", newline="") as f:
+        rows = csv.writer(f, delimiter="\t", lineterminator="\n")
+        if not f.tell():
+            rows.writerow(["Date", "Where", "VPN", "Soak seconds", "Submitted", "Succeeded",
+                           "Failed retryable", "Lost", "Duplicate", "Connections reused", "Result", "Notes"])
+        s = soak or {}
+        rows.writerow([datetime.now(timezone.utc).isoformat(), sys.platform, route, seconds,
+                       s.get("total_submitted"), s.get("succeeded"), s.get("failed_retryable"),
+                       s.get("lost_agents"), (server or {}).get("duplicate_executions"),
+                       s.get("connections_reused"), result, notes])
 
 
 def main():
     parser = argparse.ArgumentParser(description="24-agent VPN/proxy resilience load harness")
-    parser.add_argument("--vpn-proxy", default=None, help="Real HTTP proxy URL (e.g. http://127.0.0.1:7890)")
+    parser.add_argument("--vpn-proxy", help="Confirmed HTTP CONNECT proxy URL; omit for simulated loopback")
     parser.add_argument("--soak-secs", type=int, default=15, help="Soak duration in seconds (use 600 for full 10-min soak)")
     parser.add_argument("--log", default=str(DEFAULT_LOG), help="Output log file path")
     parser.add_argument("--report", default=str(DEFAULT_REPORT), help="Output FIX-REPORT.md path")
     args = parser.parse_args()
 
-    if not RUNNER_BIN.exists():
-        subprocess.run(
-            ["cargo", "build", "--release", "-p", "agent-client", "--example", "repro_runner"],
-            cwd=REPO_ROOT,
-            check=True,
-        )
-
+    if args.soak_secs <= 0:
+        parser.error("--soak-secs must be positive")
     log_path = Path(args.log)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     report_path = Path(args.report)
+    history = log_path.with_name(log_path.name + ".tsv")
+    if len({p.resolve() for p in (log_path, report_path, history)}) != 3:
+        parser.error("log, report and history paths must be distinct")
+
+    route = "explicit proxy" if args.vpn_proxy is not None else "simulated loopback"
+    try:
+        runner = build_runner()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        return run_replay(runner, args, log_path, report_path, history)
+    except (RuntimeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        append_history(history, route, args.soak_secs, "FAIL", f"Run aborted: {type(exc).__name__}")
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+def run_replay(runner, args, log_path, report_path, history):
 
     sim_proxy = None
-    if args.vpn_proxy:
+    if args.vpn_proxy is not None:
         proxy_url = args.vpn_proxy
-        proxy_mode = f"Real proxy ({proxy_url})"
+        if "://" not in proxy_url:
+            proxy_url = "http://" + proxy_url
+        try:
+            check_proxy(runner, proxy_url)
+        except ValueError as exc:
+            append_history(history, "explicit proxy", args.soak_secs, "FAIL", f"Preflight: {exc}")
+            print(f"FAIL: --vpn-proxy preflight failed: {exc}. No load started; no fallback. "
+                  "Check the VPN's HTTP/mixed port. For simulated loopback omit --vpn-proxy.",
+                  file=sys.stderr)
+            return 2
+        proxy_mode = f"Explicit CONNECT proxy ({proxy_url})"
     else:
         sim_proxy = SimulatedVpnProxy(handshake_delay_ms=120, handshake_slots=4)
         proxy_url = f"http://127.0.0.1:{sim_proxy.port}"
         proxy_mode = f"Simulated loopback VPN CONNECT proxy ({proxy_url}, 120ms handshake delay, 4 slots)"
 
+    print(f"Route: {proxy_mode}", file=sys.stderr)
     raw_log_lines = []
     rsi_events = []
     breaker_open_events = []
@@ -739,6 +840,7 @@ def main():
                 ("proxy_24", True, 24),
             ]:
                 s, ev, err = run_case(
+                    runner,
                     "naive",
                     naive_url,
                     naive_health,
@@ -767,6 +869,7 @@ def main():
                 ("proxy_24", True, 24),
             ]:
                 s, ev, err = run_case(
+                    runner,
                     "resilient",
                     res_url,
                     res_health,
@@ -780,6 +883,7 @@ def main():
 
             # Step 8.1: Burst 3 x 24 concurrent
             burst_s, burst_ev, burst_err = run_case(
+                runner,
                 "resilient",
                 res_url,
                 res_health,
@@ -792,6 +896,7 @@ def main():
 
             # Step 8.2: Soak
             soak_s, soak_ev, soak_err = run_case(
+                runner,
                 "resilient",
                 res_url,
                 res_health,
@@ -811,6 +916,7 @@ def main():
                 exec_srv.restart()
 
             rec_s, rec_ev, rec_err = run_case(
+                runner,
                 "resilient",
                 res_url,
                 res_health,
@@ -854,11 +960,17 @@ def main():
         "breaker_open_events": breaker_open_events,
         "server_stats": server_stats,
     }
-    write_fix_report(report_path, log_path, report_data)
+    passed = write_fix_report(report_path, log_path, report_data)
+    verdict = "PASS" if passed else "FAIL"
+    notes = (f"burst {burst_s['succeeded']}/{burst_s['total_submitted']}; "
+             f"recovery {rec_s['succeeded']}/{rec_s['total_submitted']}, "
+             f"failed_retryable {rec_s['failed_retryable']}")
+    append_history(history, proxy_mode, args.soak_secs, verdict, notes, soak_s, server_stats)
 
-    print(f"Wrote {log_path} ({len(raw_log_lines)} lines) and {report_path}")
+    print(f"{verdict}: {notes}. Wrote {log_path} ({len(raw_log_lines)} lines) and {report_path}; appended {history}")
     print(json.dumps({"burst": burst_s, "soak": soak_s, "recovery": rec_s, "server": server_stats}, indent=2))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

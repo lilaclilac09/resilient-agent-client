@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 fn fd_count() -> usize {
     std::fs::read_dir("/proc/self/fd")
+        .or_else(|_| std::fs::read_dir("/dev/fd"))
         .map(|d| d.count())
         .unwrap_or(0)
 }
@@ -167,6 +168,22 @@ fn main() {
         None => None,
     };
 
+    if mode == "proxy-check" {
+        let proxy = proxy_origin.expect("--proxy required for proxy-check");
+        let client = Client::new(ClientConfig {
+            proxy: ProxyMode::Http(HttpConnectProxy::new(proxy)),
+            max_attempts: 1,
+            ..ClientConfig::default()
+        })
+        .expect("build proxy checker");
+        match client.get(&url) {
+            Ok(r) if r.status == 200 => return,
+            Ok(r) => eprintln!("unexpected loopback health response (HTTP {})", r.status),
+            Err(e) => eprintln!("{e}"),
+        }
+        std::process::exit(2);
+    }
+
     let fd_start = fd_count();
     let fd_peak = Arc::new(AtomicU64::new(fd_start as u64));
     let stop_bg = Arc::new(AtomicBool::new(false));
@@ -193,6 +210,7 @@ fn main() {
         })
     };
 
+    let submitted = Arc::new(AtomicU64::new(0));
     let succeeded = Arc::new(AtomicU64::new(0));
     let handshake_failed = Arc::new(AtomicU64::new(0));
     let timed_out = Arc::new(AtomicU64::new(0));
@@ -357,6 +375,7 @@ fn main() {
                 path.clone(),
                 run_id.clone(),
             );
+            let submitted = submitted.clone();
             let (ok_c, fr_c, fnr_c) = (
                 succeeded.clone(),
                 failed_retryable.clone(),
@@ -376,6 +395,7 @@ fn main() {
                     let job_id = format!("{rid}-a{i}-r{iter}");
                     let agent_id = format!("agent-{i}");
                     let body = format!("{{\"job_id\":\"{job_id}\",\"code\":\"1+1\"}}");
+                    submitted.fetch_add(1, Ordering::Relaxed);
                     let outcome = r.submit_job(
                         scheme,
                         &o,
@@ -436,10 +456,16 @@ fn main() {
     let fd_end = fd_count();
     let elapsed_ms = start.elapsed().as_millis();
 
-    let total_submitted = succeeded.load(Ordering::Relaxed)
+    let completed = succeeded.load(Ordering::Relaxed)
         + handshake_failed.load(Ordering::Relaxed)
         + failed_retryable.load(Ordering::Relaxed)
         + failed_non_retryable.load(Ordering::Relaxed);
+    let total_submitted = if soak_secs == 0 || mode == "naive" {
+        (agents * rounds) as u64
+    } else {
+        submitted.load(Ordering::Relaxed)
+    };
+    let lost_agents = total_submitted.saturating_sub(completed);
     let stages_json: Vec<String> = stage_counts
         .lock()
         .unwrap()
@@ -448,7 +474,7 @@ fn main() {
         .collect();
 
     println!(
-        "{{\"type\":\"summary\",\"run_id\":\"{run_id}\",\"mode\":\"{mode}\",\"agents\":{agents},\"rounds\":{rounds},\"soak_secs\":{soak_secs},\"elapsed_ms\":{elapsed_ms},\"total_submitted\":{total_submitted},\"succeeded\":{},\"handshake_failed\":{},\"timed_out\":{},\"failed_retryable\":{},\"failed_non_retryable\":{},\"lost_agents\":0,\"health_ok\":{},\"health_fail\":{},\"connections_opened\":{connections_opened},\"connections_reused\":{connections_reused},\"queue_depth_peak\":{queue_depth_peak},\"queue_wait_ms_total\":{queue_wait_ms_total},\"fd_start\":{fd_start},\"fd_peak\":{},\"fd_end\":{fd_end},\"rsi_events\":{rsi_events_count},\"escalations\":{escalations_count},\"failure_stages\":{{{}}}}}",
+        "{{\"type\":\"summary\",\"run_id\":\"{run_id}\",\"mode\":\"{mode}\",\"agents\":{agents},\"rounds\":{rounds},\"soak_secs\":{soak_secs},\"elapsed_ms\":{elapsed_ms},\"total_submitted\":{total_submitted},\"succeeded\":{},\"handshake_failed\":{},\"timed_out\":{},\"failed_retryable\":{},\"failed_non_retryable\":{},\"lost_agents\":{lost_agents},\"health_ok\":{},\"health_fail\":{},\"connections_opened\":{connections_opened},\"connections_reused\":{connections_reused},\"queue_depth_peak\":{queue_depth_peak},\"queue_wait_ms_total\":{queue_wait_ms_total},\"fd_start\":{fd_start},\"fd_peak\":{},\"fd_end\":{fd_end},\"rsi_events\":{rsi_events_count},\"escalations\":{escalations_count},\"failure_stages\":{{{}}}}}",
         succeeded.load(Ordering::Relaxed),
         handshake_failed.load(Ordering::Relaxed),
         timed_out.load(Ordering::Relaxed),
