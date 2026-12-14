@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn fd_count() -> usize {
     std::fs::read_dir("/proc/self/fd")
         .or_else(|_| std::fs::read_dir("/dev/fd"))
@@ -171,6 +173,10 @@ fn main() {
     if mode == "proxy-check" {
         let proxy = proxy_origin.expect("--proxy required for proxy-check");
         let client = Client::new(ClientConfig {
+            pool: PoolConfig {
+                connect_timeout: REPLAY_CONNECT_TIMEOUT,
+                ..PoolConfig::default()
+            },
             proxy: ProxyMode::Http(HttpConnectProxy::new(proxy)),
             max_attempts: 1,
             ..ClientConfig::default()
@@ -290,7 +296,7 @@ fn main() {
             pool: PoolConfig {
                 max_per_origin: 4,
                 global_max: 32,
-                connect_timeout: Duration::from_secs(10),
+                connect_timeout: REPLAY_CONNECT_TIMEOUT,
                 io_timeout: Duration::from_secs(15),
                 total_timeout: Duration::from_secs(30),
                 idle_timeout: Duration::from_secs(60),

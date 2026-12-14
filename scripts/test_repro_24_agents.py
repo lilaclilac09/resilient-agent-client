@@ -74,6 +74,12 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("CONNECT via", rows[0]["Notes"])
         self.assertNotIn("private", str(rows))
 
+    def test_proxy_check_allows_handshake_within_replay_timeout(self):
+        proxy = replay.SimulatedVpnProxy(handshake_delay_ms=5300)
+        self.addCleanup(proxy.close)
+        replay.check_proxy(replay.build_runner(), f"http://127.0.0.1:{proxy.port}")
+        self.assertEqual(proxy.tunnels, 1)
+
     def test_proxy_check_requires_tunnel_and_health_response(self):
         runner = replay.build_runner()
         proxy = replay.SimulatedVpnProxy(handshake_delay_ms=0)
