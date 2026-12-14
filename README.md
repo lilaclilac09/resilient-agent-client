@@ -67,15 +67,18 @@ resilient-agent-client/
 
 ### 24-agent local replay
 
-From the repository root with Rust/Cargo and Python 3.10+, leave the system
+From the repository root with Rust/Cargo and Python 3.9+, leave the system
 VPN as configured. With no `--vpn-proxy`, this tests a simulated CONNECT
 proxy and loopback server, **not** whether a VPN carries external traffic.
 The second run starts only if the first passes:
 
 ```sh
-python3 scripts/repro_24_agents.py --soak-secs 60 &&
-python3 scripts/repro_24_agents.py --soak-secs 600
+python3 scripts/repro_24_agents.py --soak-secs 60 --log target/replay/60.log --report target/replay/60.md &&
+python3 scripts/repro_24_agents.py --soak-secs 600 --log target/replay/600.log --report target/replay/600.md
 ```
+
+These commands keep the two results separate and leave tracked files alone.
+On macOS, use `/opt/homebrew/bin/python3.12` in place of `python3` if installed.
 
 For an explicit proxy, add `--vpn-proxy http://127.0.0.1:PORT` to both
 commands, replacing `PORT` with the HTTP/mixed port from your VPN settings.
@@ -86,7 +89,7 @@ Cargo checks the runner against the current sources on every invocation.
 Exit `0` requires every resilient job to succeed, including all 72 recovery
 jobs, plus the health, reuse, FD, duplicate and RSI checks. Exit `1` signals
 failed acceptance; `2` indicates bad arguments or proxy preflight failure.
-Each completed run replaces `tests/load-24-agents.log` and `FIX-REPORT.md`;
+With default paths, each completed run replaces `tests/load-24-agents.log` and `FIX-REPORT.md`;
 `tests/load-24-agents.log.tsv` appends one row per run, including failed
 preflights. Use `--log` and `--report` for alternate paths; the history
 follows the log path with `.tsv` appended.

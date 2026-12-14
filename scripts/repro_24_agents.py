@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -501,7 +502,7 @@ def run_case(
     health_url: str,
     agents: int,
     run_id: str,
-    proxy: str | None = None,
+    proxy: Optional[str] = None,
     rounds: int = 1,
     soak_secs: int = 0,
     naive_timeout_ms: int = 250,
