@@ -1,4 +1,5 @@
 /target
+/tests/load-24-agents.log.tsv
 harness/trip-test-output/
 
 # Secrets — NEVER commit (added 2026-11-23)
